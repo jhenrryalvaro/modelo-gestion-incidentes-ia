@@ -1,0 +1,6 @@
+    <location>/var/ossec/logs/active-responses.log</location>
+  </localfile>
+
+  <ruleset>
+    <decoder_dir>ruleset/decoders</decoder_dir>
+    <rule_dir>ruleset/rules</rule_dir>

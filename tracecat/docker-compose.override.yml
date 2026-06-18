@@ -1,0 +1,23 @@
+# docker-compose.override.yml
+# Agrega la red compartida con Tracecat a tu stack existente.
+# Docker Compose lo fusiona automáticamente con docker-compose.yml
+# al ejecutar: docker compose up -d
+
+networks:
+  # Red existente de tu stack (ajusta el nombre si es diferente)
+  default:
+    name: tesis_network
+    driver: bridge
+
+  # Red externa de Tracecat — permite que LangChain llame al webhook de Tracecat
+  tracecat_network:
+    external: true
+    name: tracecat_default
+
+services:
+  # Agrega la red de Tracecat al contenedor de LangChain
+  # para que pueda enviar alertas al SOAR
+  langchain-api:
+    networks:
+      - default
+      - tracecat_network

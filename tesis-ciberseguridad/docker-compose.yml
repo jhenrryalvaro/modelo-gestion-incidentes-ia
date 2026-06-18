@@ -1,0 +1,233 @@
+# ============================================================
+# TESIS: Modelo de gestión de incidentes de ciberseguridad
+# Stack completo — Docker Compose
+# macOS Intel · 16 GB RAM
+# ============================================================
+#
+# ORDEN DE INICIO:
+#   docker compose up -d wazuh.manager wazuh.indexer wazuh.dashboard
+#   (esperar ~3 min que Wazuh inicie)
+#   docker compose up -d modelo-ml langchain-service
+#   docker compose up -d dvwa
+#
+# INICIO COMPLETO (después de la primera vez):
+#   docker compose up -d
+#
+# DETENER TODO:
+#   docker compose down
+#
+# VER LOGS:
+#   docker compose logs -f modelo-ml
+#   docker compose logs -f wazuh.manager
+# ============================================================
+
+services:
+
+  # ──────────────────────────────────────────
+  # WAZUH INDEXER (Elasticsearch interno)
+  # ──────────────────────────────────────────
+  wazuh.indexer:
+    image: wazuh/wazuh-indexer:4.7.3
+    container_name: wazuh-indexer
+    hostname: wazuh.indexer
+    restart: unless-stopped
+    environment:
+      - "OPENSEARCH_JAVA_OPTS=-Xms1g -Xmx1g"
+      - bootstrap.memory_lock=true
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      - wazuh-indexer-data:/var/lib/wazuh-indexer
+      - ./wazuh/config/wazuh_indexer.yml:/usr/share/wazuh-indexer/opensearch.yml:ro
+      - ../config/wazuh_indexer_ssl_certs/root-ca.pem:/usr/share/wazuh-indexer/certs/root-ca.pem
+      - ../config/wazuh_indexer_ssl_certs/wazuh.indexer-key.pem:/usr/share/wazuh-indexer/certs/wazuh.indexer-key.pem
+      - ../config/wazuh_indexer_ssl_certs/wazuh.indexer.pem:/usr/share/wazuh-indexer/certs/wazuh.indexer.pem
+      - ../config/wazuh_indexer_ssl_certs/admin.pem:/usr/share/wazuh-indexer/certs/admin.pem
+      - ../config/wazuh_indexer_ssl_certs/admin-key.pem:/usr/share/wazuh-indexer/certs/admin-key.pem
+    networks:
+      - tesis-network
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'cat < /dev/null > /dev/tcp/localhost/9200' && echo ok"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # ──────────────────────────────────────────
+  # WAZUH MANAGER (SIEM/XDR - núcleo)
+  # ──────────────────────────────────────────
+  wazuh.manager:
+    image: wazuh/wazuh-manager:4.7.3
+    container_name: wazuh-manager
+    hostname: wazuh.manager
+    restart: unless-stopped
+    depends_on:
+      wazuh.indexer:
+        condition: service_healthy
+    environment:
+      - INDEXER_URL=https://wazuh.indexer:9200
+      - INDEXER_USERNAME=admin
+      - INDEXER_PASSWORD=admin
+      - FILEBEAT_SSL_VERIFICATION_MODE=none
+      - SSL_CERTIFICATE_AUTHORITIES=/etc/ssl/root-ca.pem
+      - SSL_CERTIFICATE=/etc/ssl/filebeat.pem
+      - SSL_KEY=/etc/ssl/filebeat.key
+    volumes:
+      - wazuh-manager-data:/var/ossec/data
+      - wazuh-manager-logs:/var/ossec/logs
+      - wazuh-manager-queue:/var/ossec/queue
+      # Integración con modelo ML (active-response)
+      - ./wazuh/active-response/modelo-ml-ar.sh:/var/ossec/active-response/bin/modelo-ml-ar.sh
+      # Reglas personalizadas para sistemas web
+      - ./wazuh/config/local_rules.xml:/var/ossec/etc/rules/local_rules.xml:ro
+      # Certificados SSL para filebeat
+      - ../config/wazuh_indexer_ssl_certs/root-ca-manager.pem:/etc/ssl/root-ca.pem
+      - ../config/wazuh_indexer_ssl_certs/wazuh.manager.pem:/etc/ssl/filebeat.pem
+      - ../config/wazuh_indexer_ssl_certs/wazuh.manager-key.pem:/etc/ssl/filebeat.key
+      # Configuración de ossec
+      - ./wazuh/config/ossec.conf:/var/ossec/etc/ossec.conf:ro
+    ports:
+      - "1514:1514/udp"    # agentes Wazuh
+      - "1515:1515"        # registro de agentes
+      - "55000:55000"      # API REST de Wazuh
+    networks:
+      - tesis-network
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'cat < /dev/null > /dev/tcp/localhost/55000'"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # ──────────────────────────────────────────
+  # WAZUH DASHBOARD (interfaz web)
+  # ──────────────────────────────────────────
+  wazuh.dashboard:
+    image: wazuh/wazuh-dashboard:4.7.3
+    container_name: wazuh-dashboard
+    hostname: wazuh.dashboard
+    restart: unless-stopped
+    depends_on:
+      wazuh.manager:
+        condition: service_healthy
+    environment:
+      - INDEXER_USERNAME=admin
+      - INDEXER_PASSWORD=admin
+      - WAZUH_API_URL=https://wazuh.manager
+      - DASHBOARD_USERNAME=kibanaserver
+      - DASHBOARD_PASSWORD=kibanaserver
+    volumes:
+      - wazuh-dashboard-config:/usr/share/wazuh-dashboard/data/wazuh/config
+      - ../config/wazuh_indexer_ssl_certs/wazuh.dashboard.pem:/usr/share/wazuh-dashboard/certs/wazuh-dashboard.pem
+      - ../config/wazuh_indexer_ssl_certs/wazuh.dashboard-key.pem:/usr/share/wazuh-dashboard/certs/wazuh-dashboard-key.pem
+      - ../config/wazuh_indexer_ssl_certs/root-ca.pem:/usr/share/wazuh-dashboard/certs/root-ca.pem
+    ports:
+      - "443:5601"         # dashboard web → https://localhost
+    networks:
+      - tesis-network
+
+  # ──────────────────────────────────────────
+  # MODELO ML (FastAPI + Random Forest)
+  # ──────────────────────────────────────────
+  modelo-ml:
+    build:
+      context: ./modelo-ml
+      dockerfile: Dockerfile
+    container_name: modelo-ml
+    hostname: modelo-ml
+    restart: unless-stopped
+    environment:
+      - PYTHONUNBUFFERED=1
+      - MODEL_PATH=/app/modelo_output/modelo_rf_cicids2017.pkl
+      - SCALER_PATH=/app/modelo_output/scaler.pkl
+      - FEATURES_PATH=/app/modelo_output/feature_cols.json
+    volumes:
+      # Código fuente montado como volumen → cambios sin rebuild
+      - ./modelo-ml/app:/app
+      # Modelo entrenado (generado por 02_entrenamiento_modelo.py)
+      - ./modelo-ml/modelo_output:/app/modelo_output
+    ports:
+      - "8000:8000"        # http://localhost:8000/docs
+    networks:
+      - tesis-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  # ──────────────────────────────────────────
+  # LANGCHAIN SERVICE (análisis semántico con Claude API)
+  # ──────────────────────────────────────────
+  langchain-service:
+    build:
+      context: ./langchain-service
+      dockerfile: Dockerfile
+    container_name: langchain-service
+    hostname: langchain-service
+    restart: unless-stopped
+    environment:
+      - PYTHONUNBUFFERED=1
+      # Poner tu API key de Anthropic aquí o en archivo .env
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - GOOGLE_API_KEY=${GOOGLE_API_KEY}
+      - LLM_PROVIDER=${LLM_PROVIDER:-anthropic}
+      - MODELO_ML_URL=http://modelo-ml:8000
+    volumes:
+      - ./langchain-service/app:/app
+    ports:
+      - "8001:8001"        # http://localhost:8001/docs
+    networks:
+      - tesis-network
+    depends_on:
+      modelo-ml:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  # ──────────────────────────────────────────
+  # DVWA (laboratorio web vulnerable)
+  # ──────────────────────────────────────────
+  dvwa:
+    image: vulnerables/web-dvwa:latest
+    container_name: dvwa
+    hostname: dvwa
+    restart: unless-stopped
+    ports:
+      - "8080:80"          # http://localhost:8080
+    networks:
+      - tesis-network      # misma red → Wazuh puede monitorear
+
+  # ──────────────────────────────────────────
+  # TRACECAT (SOAR)
+  # ──────────────────────────────────────────
+  # Nota: Tracecat tiene su propio docker-compose oficial.
+  # Se integra via webhook apuntando a http://tracecat:8002
+  # Instrucciones: https://docs.tracecat.com/installation
+  # Por ahora dejamos el placeholder para integrarlo en la fase OE3.
+
+# ──────────────────────────────────────────
+# VOLÚMENES PERSISTENTES
+# ──────────────────────────────────────────
+volumes:
+  wazuh-indexer-data:
+  wazuh-manager-data:
+  wazuh-manager-logs:
+  wazuh-manager-queue:
+  wazuh-dashboard-config:
+
+# ──────────────────────────────────────────
+# RED INTERNA DEL LABORATORIO
+# ──────────────────────────────────────────
+networks:
+  tesis-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.29.0.0/24

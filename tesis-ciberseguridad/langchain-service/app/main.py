@@ -1,0 +1,268 @@
+"""
+TESIS: Modelo de gestión de incidentes de ciberseguridad asistida por IA
+Servicio: langchain-service  (contenedor Docker)
+Puerto:   8001
+Función:  Análisis semántico de incidentes detectados por el modelo ML
+          usando LangChain + LLM configurable (Claude API o Google Gemini)
+
+Proveedores soportados (variable LLM_PROVIDER en .env):
+  - anthropic  → Claude claude-sonnet-4-6 (producción / tesis oficial)
+  - google     → Gemini 1.5 Flash         (desarrollo / tier gratuito)
+"""
+
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+from typing import Optional, Dict, Any
+import httpx, os, time
+from datetime import datetime
+
+from langchain.prompts import ChatPromptTemplate
+from langchain.schema import StrOutputParser
+
+# ── Configuración ────────────────────────────────────────
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
+GOOGLE_API_KEY    = os.getenv("GOOGLE_API_KEY", "")
+MODELO_ML_URL     = os.getenv("MODELO_ML_URL", "http://modelo-ml:8000")
+LLM_PROVIDER      = os.getenv("LLM_PROVIDER", "anthropic").lower()  # "anthropic" o "google"
+
+# ── Selección de proveedor LLM ────────────────────────────
+if LLM_PROVIDER == "google":
+    from langchain_google_genai import ChatGoogleGenerativeAI
+    if not GOOGLE_API_KEY:
+        print("⚠ GOOGLE_API_KEY no configurada.")
+        print("  Obtén tu key gratis en: https://aistudio.google.com/apikey")
+    llm = ChatGoogleGenerativeAI(
+        model="gemini-2.0-flash-lite",
+        google_api_key=GOOGLE_API_KEY,
+        max_output_tokens=1000,
+        temperature=0
+    )
+    LLM_MODEL_NAME = "gemini-2.0-flash-lite"
+    print(f"✓ LLM: Google Gemini 1.5 Flash (desarrollo)")
+
+else:  # anthropic (default — usado en experimentos oficiales de tesis)
+    from langchain_anthropic import ChatAnthropic
+    if not ANTHROPIC_API_KEY:
+        print("⚠ ANTHROPIC_API_KEY no configurada.")
+        print("  Agrega tu API key en el archivo .env")
+    llm = ChatAnthropic(
+        model="claude-sonnet-4-6",
+        api_key=ANTHROPIC_API_KEY,
+        max_tokens=1000,
+        temperature=0
+    )
+    LLM_MODEL_NAME = "claude-sonnet-4-6"
+    print(f"✓ LLM: Anthropic Claude Sonnet 4.6 (producción)")
+
+# Prompt de análisis de incidentes de seguridad en sistemas web
+PROMPT_ANALISIS = ChatPromptTemplate.from_messages([
+    ("system", """Eres un analista de ciberseguridad especializado en incidentes 
+en sistemas web. Tu función es analizar alertas de seguridad y generar 
+un análisis estructurado para apoyar la respuesta al incidente.
+Responde SIEMPRE en español. Sé conciso y técnicamente preciso."""),
+
+    ("human", """Analiza el siguiente incidente de seguridad detectado en un sistema web:
+
+ALERTA ID: {alerta_id}
+CLASIFICACIÓN ML: {etiqueta} (probabilidad: {probabilidad:.1%})
+CONFIANZA DEL MODELO: {confianza}
+TIMESTAMP: {timestamp}
+FEATURES RELEVANTES DEL TRÁFICO:
+{features_resumen}
+
+Proporciona un análisis estructurado con exactamente estas secciones:
+
+1. TIPO DE ATAQUE PROBABLE: (técnica MITRE ATT&CK si aplica)
+2. NIVEL DE RIESGO: (Crítico / Alto / Medio / Bajo) con justificación breve
+3. ACTIVOS EN RIESGO: qué componentes del sistema web pueden estar afectados
+4. INDICADORES CLAVE: las 3 features más sospechosas y por qué
+5. ACCIÓN RECOMENDADA: qué debe hacer el analista en los próximos 5 minutos
+6. PLAYBOOK SUGERIDO: nombre del playbook de respuesta (bloqueo_ip / aislamiento_host / monitoreo_extendido / ninguno)
+
+Sé directo y accionable. Máximo 200 palabras.""")
+])
+
+cadena_analisis = PROMPT_ANALISIS | llm | StrOutputParser()
+
+# ── App ───────────────────────────────────────────────────
+app = FastAPI(
+    title="LangChain Service — Análisis de Incidentes",
+    description="Análisis semántico de incidentes de seguridad web · Tesis maestría",
+    version="1.0.0"
+)
+
+# ── Schemas ───────────────────────────────────────────────
+class IncidenteRequest(BaseModel):
+    alerta_id:           str
+    etiqueta:            str            # BENIGN o ATAQUE
+    probabilidad_ataque: float
+    confianza:           str
+    features:            Dict[str, float]
+    timestamp:           str = ""
+
+class AnalisisResponse(BaseModel):
+    alerta_id:              str
+    analisis:               str         # texto del LLM
+    playbook_sugerido:      str
+    tiempo_analisis_ms:     float
+    timestamp_respuesta:    str
+    llm_disponible:         bool
+
+class PipelineRequest(BaseModel):
+    """
+    Endpoint principal del pipeline completo:
+    recibe features crudas → llama al modelo ML → analiza con LLM
+    Un solo endpoint que orquesta todo.
+    """
+    alerta_id:  str = "N/A"
+    timestamp:  str = ""
+    features:   Dict[str, float]
+
+# ── Endpoints ────────────────────────────────────────────
+@app.get("/")
+def root():
+    return {
+        "servicio":    "langchain-service",
+        "llm_provider": LLM_PROVIDER,
+        "llm_model":   LLM_MODEL_NAME,
+        "modelo_ml":   MODELO_ML_URL,
+        "api_key_ok":  bool(GOOGLE_API_KEY) if LLM_PROVIDER == "google" else bool(ANTHROPIC_API_KEY)
+    }
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "timestamp": datetime.now().isoformat()}
+
+
+@app.post("/analizar", response_model=AnalisisResponse)
+async def analizar(incidente: IncidenteRequest):
+    """
+    Recibe la predicción ya hecha por modelo-ml
+    y genera el análisis semántico con el LLM.
+    """
+    inicio = time.time()
+
+    # Verificar que la API key del proveedor activo esté configurada
+    api_key_activa = GOOGLE_API_KEY if LLM_PROVIDER == "google" else ANTHROPIC_API_KEY
+    if not api_key_activa:
+        proveedor_msg = "GOOGLE_API_KEY (https://aistudio.google.com/apikey)" \
+            if LLM_PROVIDER == "google" else "ANTHROPIC_API_KEY (https://console.anthropic.com)"
+        return AnalisisResponse(
+            alerta_id=incidente.alerta_id,
+            analisis=f"⚠ API key no configurada. Agrega {proveedor_msg} en .env",
+            playbook_sugerido="ninguno",
+            tiempo_analisis_ms=0,
+            timestamp_respuesta=datetime.now().isoformat(),
+            llm_disponible=False
+        )
+
+    try:
+        # Resumir las features más relevantes para el prompt
+        # (evitar enviar 80 features al LLM — solo las top 10 por valor absoluto)
+        features_ordenadas = sorted(
+            incidente.features.items(),
+            key=lambda x: abs(x[1]),
+            reverse=True
+        )[:10]
+        features_resumen = "\n".join(
+            f"  - {k}: {v:.4f}" for k, v in features_ordenadas
+        )
+
+        # Llamar al LLM
+        analisis_texto = await cadena_analisis.ainvoke({
+            "alerta_id":       incidente.alerta_id,
+            "etiqueta":        incidente.etiqueta,
+            "probabilidad":    incidente.probabilidad_ataque,
+            "confianza":       incidente.confianza,
+            "timestamp":       incidente.timestamp or datetime.now().isoformat(),
+            "features_resumen": features_resumen
+        })
+
+        # Extraer playbook sugerido del texto
+        playbook = "ninguno"
+        for p in ["bloqueo_ip", "aislamiento_host", "monitoreo_extendido"]:
+            if p in analisis_texto.lower():
+                playbook = p
+                break
+
+        tiempo = (time.time() - inicio) * 1000
+
+        return AnalisisResponse(
+            alerta_id=incidente.alerta_id,
+            analisis=analisis_texto,
+            playbook_sugerido=playbook,
+            tiempo_analisis_ms=round(tiempo, 2),
+            timestamp_respuesta=datetime.now().isoformat(),
+            llm_disponible=True
+        )
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error LLM: {str(e)}")
+
+
+@app.post("/pipeline")
+async def pipeline_completo(request: PipelineRequest):
+    """
+    Pipeline completo en un solo endpoint:
+    features → modelo-ml → LLM → respuesta unificada
+
+    Este es el endpoint que Wazuh llama para el ciclo completo.
+    Mide MTTD (tiempo hasta predicción ML) y
+    MTTR (tiempo total hasta recomendación de respuesta).
+    """
+    inicio_total = time.time()
+
+    # PASO 1: Llamar al modelo ML
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        try:
+            r = await client.post(
+                f"{MODELO_ML_URL}/predecir",
+                json={
+                    "alerta_id": request.alerta_id,
+                    "timestamp": request.timestamp,
+                    "features":  request.features
+                }
+            )
+            prediccion = r.json()
+        except Exception as e:
+            raise HTTPException(
+                status_code=503,
+                detail=f"No se pudo contactar modelo-ml: {str(e)}"
+            )
+
+    mttd_ms = prediccion.get("tiempo_inferencia_ms", 0)
+
+    # PASO 2: Si es BENIGN con alta confianza, no gastar tokens LLM
+    if prediccion["etiqueta"] == "BENIGN" and prediccion["confianza"] == "alta":
+        return {
+            "alerta_id":        request.alerta_id,
+            "prediccion":       prediccion,
+            "analisis":         None,
+            "playbook":         "ninguno",
+            "mttd_ms":          mttd_ms,
+            "mttr_ms":          round((time.time()-inicio_total)*1000, 2),
+            "pipeline_completo": True
+        }
+
+    # PASO 3: Analizar con LLM solo si es ATAQUE o confianza baja
+    analisis_req = IncidenteRequest(
+        alerta_id=request.alerta_id,
+        etiqueta=prediccion["etiqueta"],
+        probabilidad_ataque=prediccion["probabilidad_ataque"],
+        confianza=prediccion["confianza"],
+        features=request.features,
+        timestamp=request.timestamp
+    )
+    analisis = await analizar(analisis_req)
+
+    mttr_ms = round((time.time() - inicio_total) * 1000, 2)
+
+    return {
+        "alerta_id":         request.alerta_id,
+        "prediccion":        prediccion,
+        "analisis":          analisis.analisis,
+        "playbook":          analisis.playbook_sugerido,
+        "mttd_ms":           mttd_ms,          # ← métrica MTTD de tu tesis
+        "mttr_ms":           mttr_ms,           # ← métrica MTTR de tu tesis
+        "pipeline_completo": True
+    }

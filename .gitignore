@@ -1,0 +1,12 @@
+# Datasets
+entrenamiento/cicids2017/
+
+# Datos procesados
+entrenamiento/modelo_output/
+tesis-ciberseguridad/modelo-ml/modelo_output/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/

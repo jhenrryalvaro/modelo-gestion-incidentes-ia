@@ -1,0 +1,16 @@
+fastapi==0.111.0
+uvicorn==0.30.1
+httpx==0.27.0
+pydantic==2.7.4
+
+# LangChain core
+langchain==0.2.6
+langchain-core==0.2.10
+
+# Proveedor Anthropic (producción — experimentos oficiales tesis)
+langchain-anthropic==0.1.19
+anthropic==0.28.0
+
+# Proveedor Google Gemini (desarrollo — tier gratuito)
+langchain-google-genai==1.0.7
+google-generativeai==0.7.2

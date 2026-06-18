@@ -1,0 +1,49 @@
+<!-- ============================================================
+     Reglas personalizadas — Tesis ciberseguridad
+     Detección de ataques web en DVWA
+     ============================================================ -->
+
+<group name="tesis,web_attacks,">
+
+  <!-- ─── SQL Injection ──────────────────────────────────── -->
+  <rule id="100001" level="10">
+    <if_group>web</if_group>
+    <url>select|union|insert|drop|delete|update|cast|convert|declare|exec</url>
+    <description>Posible SQL Injection detectado en solicitud HTTP</description>
+    <group>sqli,attack,</group>
+  </rule>
+
+  <!-- ─── XSS ────────────────────────────────────────────── -->
+  <rule id="100002" level="8">
+    <if_group>web</if_group>
+    <url>script|javascript|onerror|onload|document.cookie</url>
+    <description>Posible Cross-Site Scripting (XSS) detectado</description>
+    <group>xss,attack,</group>
+  </rule>
+
+  <!-- ─── Path Traversal ─────────────────────────────────── -->
+  <rule id="100003" level="9">
+    <if_group>web</if_group>
+    <url>../|etc/passwd|etc/shadow|proc/self</url>
+    <description>Posible Path Traversal / LFI detectado</description>
+    <group>traversal,attack,</group>
+  </rule>
+
+  <!-- ─── Command Injection ──────────────────────────────── -->
+  <rule id="100004" level="12">
+    <if_group>web</if_group>
+    <url>wget |curl |chmod |/bin/sh|cmd=|exec=</url>
+    <description>Posible Command Injection detectado — riesgo crítico</description>
+    <group>cmdi,attack,</group>
+  </rule>
+
+  <!-- ─── Brute Force login ──────────────────────────────── -->
+  <rule id="100006" level="10" frequency="8" timeframe="60">
+    <if_matched_group>web</if_matched_group>
+    <url>login|signin|auth|password</url>
+    <same_source_ip />
+    <description>Posible ataque de fuerza bruta al login</description>
+    <group>bruteforce,attack,</group>
+  </rule>
+
+</group>
