@@ -16,7 +16,7 @@ echo "================================================"
 echo ""
 echo "[1/5] Iniciando Wazuh Indexer..."
 cd "$TESIS_DIR"
-docker compose start wazuh.indexer 2>/dev/null || docker compose up -d wazuh.indexer
+docker compose up -d wazuh.indexer
 echo "Esperando 45 segundos..."
 sleep 45
 docker ps --format "  {{.Names}}: {{.Status}}" | grep wazuh-indexer
@@ -24,7 +24,7 @@ docker ps --format "  {{.Names}}: {{.Status}}" | grep wazuh-indexer
 # ── 2. Wazuh Manager ─────────────────────────────
 echo ""
 echo "[2/5] Iniciando Wazuh Manager..."
-docker compose start wazuh.manager 2>/dev/null || docker compose up -d wazuh.manager
+docker compose up -d wazuh.manager
 echo "Esperando 45 segundos..."
 sleep 45
 
@@ -42,15 +42,14 @@ docker ps --format "  {{.Names}}: {{.Status}}" | grep wazuh-manager
 # ── 3. Wazuh Dashboard ───────────────────────────
 echo ""
 echo "[3/5] Iniciando Wazuh Dashboard..."
-docker compose start wazuh.dashboard 2>/dev/null || docker compose up -d wazuh.dashboard
+docker compose up -d wazuh.dashboard
 sleep 10
 docker ps --format "  {{.Names}}: {{.Status}}" | grep wazuh-dashboard
 
 # ── 4. Modelo ML + LangChain + DVWA ─────────────
 echo ""
 echo "[4/5] Iniciando Modelo ML, LangChain y DVWA..."
-docker compose start modelo-ml langchain-service dvwa 2>/dev/null || \
-  docker compose up -d modelo-ml langchain-service dvwa
+docker compose up -d modelo-ml langchain-service dvwa
 sleep 15
 docker ps --format "  {{.Names}}: {{.Status}}" | grep -E "modelo-ml|langchain|dvwa"
 
@@ -58,7 +57,7 @@ docker ps --format "  {{.Names}}: {{.Status}}" | grep -E "modelo-ml|langchain|dv
 echo ""
 echo "[5/5] Iniciando Tracecat (SOAR)..."
 cd "$TRACECAT_DIR"
-docker compose start 2>/dev/null || docker compose up -d
+docker compose -f docker-compose.yml start 2>/dev/null || docker compose -f docker-compose.yml up -d
 sleep 10
 docker ps --format "  {{.Names}}: {{.Status}}" | grep -E "api|ui|temporal|caddy" | head -5
 

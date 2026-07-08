@@ -17,7 +17,7 @@ networks:
 services:
   # Agrega la red de Tracecat al contenedor de LangChain
   # para que pueda enviar alertas al SOAR
-  langchain-api:
+  langchain-service:
     networks:
       - default
       - tracecat_network
