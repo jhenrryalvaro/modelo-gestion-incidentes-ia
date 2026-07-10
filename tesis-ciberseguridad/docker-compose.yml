@@ -177,6 +177,7 @@ services:
       - GOOGLE_API_KEY=${GOOGLE_API_KEY}
       - LLM_PROVIDER=${LLM_PROVIDER:-anthropic}
       - MODELO_ML_URL=http://modelo-ml:8000
+      - TRACECAT_WEBHOOK_URL=${TRACECAT_WEBHOOK_URL:-}
     volumes:
       - ./langchain-service/app:/app
     ports:
@@ -194,16 +195,28 @@ services:
 
   # ──────────────────────────────────────────
   # DVWA (laboratorio web vulnerable)
+  # Imagen propia: agrega wazuh-agent y se auto-registra
+  # contra el manager en cada arranque (ver dvwa/entrypoint.sh)
   # ──────────────────────────────────────────
   dvwa:
-    image: vulnerables/web-dvwa:latest
+    build:
+      context: ./dvwa
+      dockerfile: Dockerfile
     container_name: dvwa
     hostname: dvwa
     restart: unless-stopped
+    environment:
+      - WAZUH_API_URL=https://wazuh.manager:55000
+      - WAZUH_API_USER=wazuh
+      - WAZUH_API_PASSWORD=wazuh
+      - AGENT_NAME=dvwa-local
     ports:
       - "8080:80"          # http://localhost:8080
     networks:
       - tesis-network      # misma red → Wazuh puede monitorear
+    depends_on:
+      wazuh.manager:
+        condition: service_healthy
 
   # ──────────────────────────────────────────
   # TRACECAT (SOAR)
