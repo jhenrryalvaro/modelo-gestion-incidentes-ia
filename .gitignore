@@ -10,3 +10,8 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+
+# Secrets — never commit (keys already exposed in history, rotate them)
+.env
+*.env
+!*.env.example
