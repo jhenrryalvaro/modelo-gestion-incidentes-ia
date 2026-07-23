@@ -65,4 +65,29 @@ PYEOF
 echo "[wazuh] Starting wazuh-agent..."
 /var/ossec/bin/wazuh-control start
 
+# --- Step 3: real IP block enforcement dependencies ---
+
+# iptables + jq are needed by the bloqueo-ip-tesis.sh active-response script.
+if ! command -v iptables >/dev/null 2>&1; then
+  echo "[step3] Instalando iptables + jq..."
+  # vulnerables/web-dvwa es Debian 9 (stretch), EOL: archive.debian.org ya no
+  # firma sus repos (mismo motivo por el que el Dockerfile usa
+  # --allow-unauthenticated para wazuh-agent). Sin estas flags, apt-get
+  # install falla con "unauthenticated packages" y devuelve un binario
+  # inexistente sin que el resto del entrypoint se entere.
+  apt-get update -o Acquire::Check-Valid-Until=false --allow-unauthenticated && \
+    apt-get install -y --allow-unauthenticated --no-install-recommends iptables jq && \
+    rm -rf /var/lib/apt/lists/*
+fi
+
+AR_BIN_DIR="/var/ossec/active-response/bin"
+mkdir -p "$AR_BIN_DIR"
+if [ -f /tmp/bloqueo-ip-tesis.sh ]; then
+  cp /tmp/bloqueo-ip-tesis.sh "$AR_BIN_DIR/bloqueo-ip-tesis.sh"
+fi
+chown root:root "$AR_BIN_DIR/bloqueo-ip-tesis.sh"
+chmod 750 "$AR_BIN_DIR/bloqueo-ip-tesis.sh"
+
+# --- end Step 3 additions ---
+
 exec /main.sh

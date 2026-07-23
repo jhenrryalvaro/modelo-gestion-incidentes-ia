@@ -1,0 +1,95 @@
+# Actions to add to your existing Step-2 Tracecat workflow that receives the
+# despachar_tracecat() webhook. Written against Tracecat's YAML workflow DSL
+# (core.http_request / core.transform / core.conditional action types) —
+# confirm exact action-type names and field syntax against your installed
+# Tracecat version's docs/UI action picker, since the DSL has evolved fast.
+#
+# Assumes the webhook trigger already exposes the POSTed JSON as
+# `TRIGGER` (Tracecat's convention for the workflow's input payload), with
+# fields: TRIGGER.alert_id, TRIGGER.playbook, TRIGGER.severity,
+#         TRIGGER.source_ip, TRIGGER.rule_description,
+#         TRIGGER.llm_recommendation, TRIGGER.tags
+#
+# Secrets to add in Tracecat's secrets manager before this runs:
+#   WAZUH_API_USER = wazuh
+#   WAZUH_API_PASS = wazuh
+#   WAZUH_API_BASE = https://host.docker.internal:55000   (or the reachable
+#     host address from inside the Tracecat containers — see note at bottom)
+
+actions:
+
+  - ref: check_playbook_is_bloqueo_ip
+    action: core.conditional
+    depends_on: [] # attach after your existing Step-2 logging action
+    args:
+      condition: "${{ TRIGGER.playbook == 'bloqueo_ip' }}"
+
+  - ref: wazuh_authenticate
+    action: core.http_request
+    depends_on: [check_playbook_is_bloqueo_ip]
+    run_if: "${{ check_playbook_is_bloqueo_ip.result == true }}"
+    args:
+      url: "${{ SECRETS.wazuh.WAZUH_API_BASE }}/security/user/authenticate"
+      method: POST
+      auth:
+        type: basic
+        username: "${{ SECRETS.wazuh.WAZUH_API_USER }}"
+        password: "${{ SECRETS.wazuh.WAZUH_API_PASS }}"
+      # lab-only: Wazuh's default cert is self-signed
+      verify_ssl: false
+
+  - ref: wazuh_lookup_dvwa_agent_id
+    action: core.http_request
+    depends_on: [wazuh_authenticate]
+    args:
+      url: "${{ SECRETS.wazuh.WAZUH_API_BASE }}/agents?name=dvwa"
+      method: GET
+      headers:
+        Authorization: "Bearer ${{ wazuh_authenticate.result.data.token }}"
+      verify_ssl: false
+
+  - ref: wazuh_trigger_active_response
+    action: core.http_request
+    depends_on: [wazuh_lookup_dvwa_agent_id]
+    args:
+      url: >-
+        ${{ SECRETS.wazuh.WAZUH_API_BASE }}/active-response
+        ?agents_list=${{ wazuh_lookup_dvwa_agent_id.result.data.affected_items[0].id }}
+      method: PUT
+      headers:
+        Authorization: "Bearer ${{ wazuh_authenticate.result.data.token }}"
+        Content-Type: "application/json"
+      verify_ssl: false
+      body:
+        command: "!bloqueo-ip-tesis.sh"
+        arguments:
+          - "${{ TRIGGER.source_ip }}"
+          - "${{ TRIGGER.alert_id }}"
+          - "${{ TRIGGER.severity }}"
+
+  - ref: log_enforcement_result
+    action: core.transform
+    depends_on: [wazuh_trigger_active_response]
+    args:
+      # surfaces in Tracecat run history so you have a clean artifact per
+      # execution for the thesis's evaluation chapter without needing to
+      # cross-reference the Wazuh AR log for every run
+      value:
+        alert_id: "${{ TRIGGER.alert_id }}"
+        source_ip: "${{ TRIGGER.source_ip }}"
+        playbook: "${{ TRIGGER.playbook }}"
+        wazuh_agent_id: "${{ wazuh_lookup_dvwa_agent_id.result.data.affected_items[0].id }}"
+        active_response_http_status: "${{ wazuh_trigger_active_response.result.status }}"
+        active_response_response: "${{ wazuh_trigger_active_response.result.data }}"
+
+# --- Networking note ---
+# Tracecat's containers are on tracecat_core / tracecat_temporal etc., not tesis-network.
+# That's fine here because we only ever talk to the Wazuh *manager's* REST API on the host
+# (port 55000), never to the dvwa container directly. From inside a Tracecat container:
+#   - on Docker Desktop (Mac/Windows): use https://host.docker.internal:55000
+#   - on Linux Docker Engine: host.docker.internal isn't mapped by default; either add
+#     `extra_hosts: ["host.docker.internal:host-gateway"]` to the Tracecat compose file's
+#     relevant service(s), or use the host's actual LAN/bridge IP.
+# This is the one thing worth testing first in isolation (a plain curl from inside a
+# Tracecat container to the Wazuh API) before wiring the whole workflow, since a networking
+# miss here will look identical to an auth failure in the run history.

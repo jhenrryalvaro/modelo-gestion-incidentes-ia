@@ -28,6 +28,7 @@
 # https://documentation.wazuh.com/current/user-manual/capabilities/active-response/custom-active-response-scripts.html
 
 import sys
+import os
 import json
 import urllib.request
 import urllib.error
@@ -41,6 +42,7 @@ def log(msg: str) -> None:
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     line = f"[{ts}] {msg}"
     try:
+        os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
         with open(LOG_FILE, "a") as f:
             f.write(line + "\n")
     except OSError:

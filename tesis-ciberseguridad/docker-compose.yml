@@ -80,16 +80,23 @@ services:
       - wazuh-manager-data:/var/ossec/data
       - wazuh-manager-logs:/var/ossec/logs
       - wazuh-manager-queue:/var/ossec/queue
+      # /var/ossec/etc es "permanent data" para el entrypoint de Wazuh: si se
+      # bindea un archivo suelto directo ahí, Docker crea el directorio antes
+      # de que corra el entrypoint, y este lo ve "ya montado" y NUNCA restaura
+      # etc/shared/ (grupo default, ar.conf) desde el backup de la imagen.
+      # Por eso los archivos de config van a /wazuh-config-mount/... (el
+      # mecanismo soportado por el propio entrypoint) y no directo a /var/ossec/etc.
+      - wazuh-manager-etc:/var/ossec/etc
       # Integración con modelo ML (active-response)
-      - ./wazuh/active-response/modelo-ml-ar.sh:/var/ossec/active-response/bin/modelo-ml-ar.sh
+      - ./wazuh/active-response/modelo-ml-ar.sh:/wazuh-config-mount/active-response/bin/modelo-ml-ar.sh
       # Reglas personalizadas para sistemas web
-      - ./wazuh/config/local_rules.xml:/var/ossec/etc/rules/local_rules.xml:ro
+      - ./wazuh/config/local_rules.xml:/wazuh-config-mount/etc/rules/local_rules.xml
       # Certificados SSL para filebeat
       - ../config/wazuh_indexer_ssl_certs/root-ca-manager.pem:/etc/ssl/root-ca.pem
       - ../config/wazuh_indexer_ssl_certs/wazuh.manager.pem:/etc/ssl/filebeat.pem
       - ../config/wazuh_indexer_ssl_certs/wazuh.manager-key.pem:/etc/ssl/filebeat.key
       # Configuración de ossec
-      - ./wazuh/config/ossec.conf:/var/ossec/etc/ossec.conf:ro
+      - ./wazuh/config/ossec.conf:/wazuh-config-mount/etc/ossec.conf
     ports:
       - "1514:1514/udp"    # agentes Wazuh
       - "1514:1514/tcp"    # add this line
@@ -210,6 +217,13 @@ services:
       - WAZUH_API_USER=wazuh
       - WAZUH_API_PASSWORD=wazuh
       - AGENT_NAME=dvwa-local
+    cap_add:
+      # Step 3: bloqueo_ip - requerido para que bloqueo-ip-tesis.sh pueda
+      # modificar las reglas iptables de la netns propia del contenedor.
+      - NET_ADMIN
+      - NET_RAW
+    volumes:
+      - ./dvwa/active-response/bloqueo-ip-tesis.sh:/tmp/bloqueo-ip-tesis.sh:ro
     ports:
       - "8080:80"          # http://localhost:8080
     networks:
@@ -234,6 +248,7 @@ volumes:
   wazuh-manager-data:
   wazuh-manager-logs:
   wazuh-manager-queue:
+  wazuh-manager-etc:
   wazuh-dashboard-config:
 
 # ──────────────────────────────────────────

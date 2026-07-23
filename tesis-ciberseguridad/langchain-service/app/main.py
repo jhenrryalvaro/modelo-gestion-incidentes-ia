@@ -13,7 +13,7 @@ Proveedores soportados (variable LLM_PROVIDER en .env):
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from typing import Optional, Dict, Any
-import httpx, os, time
+import httpx, os, time, re
 from datetime import datetime
 
 from langchain.prompts import ChatPromptTemplate
@@ -54,8 +54,7 @@ else:  # anthropic (default — usado en experimentos oficiales de tesis)
     llm = ChatAnthropic(
         model="claude-sonnet-5",
         api_key=ANTHROPIC_API_KEY,
-        max_tokens=1000,
-        temperature=0
+        max_tokens=1000
     )
     LLM_MODEL_NAME = "claude-sonnet-5"
     print(f"✓ LLM: Anthropic Claude Sonnet 5 (producción)")
@@ -123,6 +122,26 @@ Sé directo y accionable. Máximo 200 palabras.""")
 ])
 
 cadena_alerta_web = PROMPT_ALERTA_WEB | llm | StrOutputParser()
+
+
+# Busca específicamente la línea "PLAYBOOK SUGERIDO: <nombre>" que piden
+# los prompts (PROMPT_ANALISIS sección 6, PROMPT_ALERTA_WEB sección 5),
+# en vez de buscar el nombre del playbook en cualquier parte del texto.
+# Antes, un `"bloqueo_ip" in analisis_texto.lower()` sobre el texto
+# completo capturaba falsos positivos cuando el LLM solo mencionaba otro
+# playbook en una frase condicional (p.ej. "solo escalar a bloqueo_ip
+# si se confirma...") aunque su recomendación real fuera otra.
+PLAYBOOK_PATTERN = re.compile(
+    r"PLAYBOOK\s+SUGERIDO:?\**\s*`?\s*(bloqueo_ip|aislamiento_host|monitoreo_extendido|ninguno)",
+    re.IGNORECASE,
+)
+
+
+def extraer_playbook(analisis_texto: str) -> str:
+    match = PLAYBOOK_PATTERN.search(analisis_texto)
+    if match:
+        return match.group(1).lower()
+    return "ninguno"
 
 
 async def despachar_tracecat(
@@ -276,11 +295,7 @@ async def analizar(incidente: IncidenteRequest):
         })
 
         # Extraer playbook sugerido del texto
-        playbook = "ninguno"
-        for p in ["bloqueo_ip", "aislamiento_host", "monitoreo_extendido"]:
-            if p in analisis_texto.lower():
-                playbook = p
-                break
+        playbook = extraer_playbook(analisis_texto)
 
         tiempo = (time.time() - inicio) * 1000
 
@@ -410,11 +425,7 @@ async def alerta_web(alerta: WebAlertaRequest):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error LLM: {str(e)}")
 
-    playbook = "ninguno"
-    for p in ["bloqueo_ip", "aislamiento_host", "monitoreo_extendido"]:
-        if p in analisis_texto.lower():
-            playbook = p
-            break
+    playbook = extraer_playbook(analisis_texto)
 
     tracecat_result = None
     if playbook != "ninguno":

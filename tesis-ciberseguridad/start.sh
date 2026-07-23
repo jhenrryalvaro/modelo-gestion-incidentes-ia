@@ -25,18 +25,23 @@ docker ps --format "  {{.Names}}: {{.Status}}" | grep wazuh-indexer
 echo ""
 echo "[2/5] Iniciando Wazuh Manager..."
 docker compose up -d wazuh.manager
-echo "Esperando 45 segundos..."
-sleep 45
 
-echo "  Inicializando archivos requeridos por Wazuh..."
-docker exec wazuh-manager bash -c "
-  mkdir -p /var/ossec/etc/shared && \
-  touch /var/ossec/etc/shared/ar.conf && \
-  touch /var/ossec/etc/client.keys && \
-  chmod 640 /var/ossec/etc/client.keys && \
-  /var/ossec/bin/wazuh-control restart
-" > /dev/null 2>&1
-sleep 20
+# Antes esto necesitaba un workaround manual (mkdir/touch de etc/shared/ar.conf
+# + wazuh-control restart) porque /var/ossec/etc no era un volumen con nombre
+# y el entrypoint de Wazuh nunca restauraba etc/shared/ correctamente. Corregido
+# en docker-compose.yml (volumen wazuh-manager-etc + montaje vía
+# /wazuh-config-mount) — ahora basta con esperar a que el healthcheck pase.
+echo "  Esperando a que wazuh-manager esté 'healthy' (hasta 4 min)..."
+status="starting"
+for i in $(seq 1 24); do
+  status=$(docker inspect --format='{{.State.Health.Status}}' wazuh-manager 2>/dev/null || echo "starting")
+  [ "$status" = "healthy" ] && break
+  sleep 10
+done
+if [ "$status" != "healthy" ]; then
+  echo "  ⚠ wazuh-manager no llegó a 'healthy' (estado: $status)."
+  echo "    Revisa: docker compose logs wazuh.manager"
+fi
 docker ps --format "  {{.Names}}: {{.Status}}" | grep wazuh-manager
 
 # ── 3. Wazuh Dashboard ───────────────────────────
