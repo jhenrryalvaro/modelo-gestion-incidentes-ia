@@ -1,0 +1,25 @@
+trial_id,tipo_ataque,condicion,ruta,mttd_ms,mttr_ms,timestamp,status,detalle
+437dadc8,sqli,con_ia,firma,,,2026-07-23T04:51:12.796271+00:00,timeout,no se encontro entrada correlacionada en logs dentro del timeout
+73351427,sqli,con_ia,firma,,,2026-07-23T04:51:51.046148+00:00,timeout,no se encontro entrada correlacionada en logs dentro del timeout
+9e69965e,sqli,con_ia,firma,,,2026-07-23T04:52:29.293383+00:00,timeout,no se encontro entrada correlacionada en logs dentro del timeout
+415e6817,sqli,con_ia,firma,,,2026-07-23T04:53:07.543928+00:00,timeout,no se encontro entrada correlacionada en logs dentro del timeout
+01cfc1c6,sqli,con_ia,firma,,,2026-07-23T04:59:32.994017+00:00,timeout,no se encontro entrada correlacionada en logs dentro del timeout
+e434f810,sqli,con_ia,firma,,,2026-07-23T05:00:06.223594+00:00,timeout,no se encontro entrada correlacionada en logs dentro del timeout
+4a176e2e,sqli,con_ia,firma,,,2026-07-23T05:00:39.472697+00:00,timeout,no se encontro entrada correlacionada en logs dentro del timeout
+b9092c8f,sqli,con_ia,firma,,,2026-07-23T05:01:12.699919+00:00,timeout,no se encontro entrada correlacionada en logs dentro del timeout
+36116f8e,sqli,con_ia,firma,,,2026-07-23T05:01:45.947296+00:00,timeout,no se encontro entrada correlacionada en logs dentro del timeout
+1a67a804,sqli,con_ia,firma,,,2026-07-23T05:02:19.216472+00:00,timeout,no se encontro entrada correlacionada en logs dentro del timeout
+aaa54752,sqli,con_ia,firma,,,2026-07-23T05:02:52.421947+00:00,timeout,no se encontro entrada correlacionada en logs dentro del timeout
+b7d39645,sqli,con_ia,firma,,,2026-07-23T05:03:25.629487+00:00,timeout,no se encontro entrada correlacionada en logs dentro del timeout
+84f3dc1f,sqli,con_ia,firma,,,2026-07-23T05:03:58.811258+00:00,timeout,no se encontro entrada correlacionada en logs dentro del timeout
+a0c4ca18,sqli,con_ia,firma,,,2026-07-23T05:04:32.022583+00:00,timeout,no se encontro entrada correlacionada en logs dentro del timeout
+5eb357f0,sqli,con_ia,firma,,,2026-07-23T05:05:05.247233+00:00,timeout,no se encontro entrada correlacionada en logs dentro del timeout
+e18697f2,sqli,con_ia,firma,,,2026-07-23T05:05:38.446319+00:00,timeout,no se encontro entrada correlacionada en logs dentro del timeout
+31a5fdb9,sqli,con_ia,firma,,,2026-07-23T05:06:11.640463+00:00,timeout,no se encontro entrada correlacionada en logs dentro del timeout
+15362c87,sqli,con_ia,firma,,,2026-07-23T05:06:44.836157+00:00,timeout,no se encontro entrada correlacionada en logs dentro del timeout
+c0c54814,sqli,con_ia,firma,,,2026-07-23T05:07:18.161191+00:00,timeout,no se encontro entrada correlacionada en logs dentro del timeout
+e5ff0df9,sqli,con_ia,firma,,,2026-07-23T05:07:51.436157+00:00,timeout,no se encontro entrada correlacionada en logs dentro del timeout
+4b435b70,sqli,con_ia,firma,,,2026-07-23T05:08:24.670696+00:00,timeout,no se encontro entrada correlacionada en logs dentro del timeout
+7f7574dd,sqli,con_ia,firma,,,2026-07-23T05:08:57.888086+00:00,timeout,no se encontro entrada correlacionada en logs dentro del timeout
+d575a251,sqli,con_ia,firma,,,2026-07-23T05:09:31.124798+00:00,timeout,no se encontro entrada correlacionada en logs dentro del timeout
+f705fee9,sqli,con_ia,firma,,,2026-07-23T05:10:04.339855+00:00,timeout,no se encontro entrada correlacionada en logs dentro del timeout
