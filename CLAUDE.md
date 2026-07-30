@@ -86,7 +86,9 @@ needs the dotted form. Easy to mix up.
 
 2. **Wazuh signature path** (the live path, DVWA → Wazuh → LLM): Wazuh's own rule engine
    (`wazuh/config/local_rules.xml`, rules 100001–100006: sqli/xss/traversal/cmdi/bruteforce)
-   parses DVWA's Apache access log and fires on the `attack` rule group. This triggers the
+   parses DVWA's Apache access log and fires on rule groups `sqli|xss|traversal|cmdi|bruteforce`
+   (the active-response's `<rules_group>` in `ossec.conf` — **not** the generic `attack` group;
+   see gotcha below on why that matters). This triggers the
    active-response script `wazuh/active-response/modelo-ml-ar.sh` on the **manager**
    (`<active-response><location>server</location>` in `ossec.conf` — despite the misleading
    "runs on the manager, called `local`" comment inside the script itself, which is stale;
@@ -139,6 +141,81 @@ evaluating). The `dvwa/active-response/bloqueo-ip-tesis.sh` and `dvwa` service's
 the actual Tracecat workflow YAML and the Wazuh API's ad-hoc active-response call shape
 against the running manager's exact API version.
 
+### In-progress: Step 4 (OE4), automated con_ia/sin_ia experiment runs
+
+`tesis-ciberseguridad/step4-test/` automates the MTTD/MTTR data collection comparing "con IA"
+vs "sin IA" (see `protocolo_experimental.md` for the full design: 9 attack types across
+2 routes, ~575 planned trials). Key scripts: `run_experiment_con_ia.py` (ruta firma = live
+DVWA attacks, ruta flujo = CICIDS2017 replay against `/pipeline`), `baseline_sin_ia.py`
+(keyboard-timed manual/semi-scripted baseline, reuses `disparar_ataque_dvwa` from the con_ia
+script so T0 firing is identical across conditions).
+
+**As of 2026-07-23/24**, `run_experiment_con_ia.py` (`--ruta firma`) went from 0/20 successful
+trials to fully working, after finding and fixing (in order of discovery):
+
+1. The script's original log-source config was entirely wrong: it assumed a host-readable
+   `/var/ossec/logs/active-responses.log` and a `langchain-service` file log — neither exists.
+   `/var/ossec/logs` is a **named Docker volume**, never bind-mounted to host, and
+   `langchain-service` never writes to a file at all (`mttd_ms`/`mttr_ms` only exist in its
+   HTTP response). The real, only source for both metrics is a single plain-text line
+   `modelo-ml-ar.sh` writes inside the `wazuh-manager` container:
+   `/var/ossec/logs/active-response/modelo-ml-ar.log`, format
+   `[ISO8601] Resultado: playbook=X mttd=Yms mttr=Zms`. The script now reads it via
+   `docker exec wazuh-manager tail ...` and regex-parses that line (see
+   `_buscar_resultado_ar()`).
+2. The `sqli` payload (`1' OR '1'='1`) never matched rule 100001 (see gotcha below) — fixed to
+   a UNION-based payload.
+3. The `cmdi` payload was invisible to Wazuh for two stacked reasons: (a) it was sent via POST
+   body, which Apache never logs in the URL field Wazuh's decoder reads — fixed by sending
+   `ip` via querystring (`$_REQUEST['ip']` accepts either) while keeping `Submit` in the POST
+   body (DVWA's form-processing gate is `isset($_POST['Submit'])`); (b) even after that, using
+   `requests`' `params=` dict silently percent-encoded `/` to `%2F`, so rule 100004's literal
+   `/bin/sh` string never matched the raw logged URL — fixed by building that one query string
+   by hand (`url_query_literal` in `PAYLOADS_DVWA["cmdi"]`) so slashes survive unencoded.
+4. `bloqueo_ip` trials block the *host's own* traffic: Docker Desktop on macOS collapses all
+   host→container traffic to one NAT IP, indistinguishable from the "attacker" IP Tracecat
+   tells `bloqueo-ip-tesis.sh` to `iptables DROP` inside the DVWA container. Without cleanup,
+   the first successful `bloqueo_ip` trial locks out every trial after it in the same batch.
+   Fixed with `_limpiar_bloqueo_ip()`: after capturing mttd/mttr, it polls (Tracecat's dispatch
+   is asynchronous relative to when mttr is logged) for the DROP rule to actually appear, then
+   removes it.
+5. `local_rules.xml` rule 100001 matched the bare substring `exec` anywhere in the URL,
+   including inside DVWA's own path `/vulnerabilities/exec/` — so *any* request to that page,
+   injection or not, was misclassified as SQLi, permanently shadowing rule 100004. Fixed:
+   `exec[^/]` (matches real injection uses like `exec(`/`exec=`, not the bare path segment).
+   Required a `wazuh.manager` recreate to apply.
+6. `ossec.conf`'s active-response was scoped to `<rules_group>attack</rules_group>`, which
+   isn't specific to the thesis's 5 custom rules — Wazuh's entire built-in
+   `0270-web_appsec_rules.xml` ruleset is wrapped in `<group name="web,appsec,attack,">`,
+   so e.g. stock rule 31530 ("POST request received", level 3, `no_log`) also carries group
+   `attack` and was silently triggering the full LLM+Tracecat pipeline on **any** POST request.
+   (`no_log` only suppresses writing to `alerts.json` — it does **not** suppress
+   active-response dispatch, which is the actual footgun here.) Fixed: narrowed to
+   `sqli|xss|traversal|cmdi|bruteforce`. Also required a `wazuh.manager` recreate.
+7. `langchain-service`'s `extraer_playbook()` crashed with a 500 (`.search()` on `None`) when
+   the LLM occasionally returned no text content (seen during rapid repeated test calls, with
+   a pydantic `TextBlock`/`ToolUseBlock` serializer warning alongside it). Fixed with a
+   null-check; required rebuilding the `langchain-service` image (`build:` context, not
+   bind-mounted, so `--force-recreate` alone isn't enough — needs `--build` too).
+
+All 7 fixes verified live against the running stack (not just read from code) — confirmed the
+exact rule ID firing for each payload, confirmed no leftover `iptables` state after batches,
+confirmed the benign-request false-positive is gone post-fix.
+
+**Not yet verified**: `xss`, `traversal`, `bruteforce` payloads/rules in `PAYLOADS_DVWA` —
+only `sqli` and `cmdi` got the full live-fire treatment above. Given how many "looks right in
+the code but isn't" issues turned up for those two, don't trust the other three without a
+`--n 1 --debug` sanity check first (watch for `regla=<expected 100002/100003/100006>` in
+`docker exec wazuh-manager tail /var/ossec/logs/active-response/modelo-ml-ar.log`, not just
+`status=ok` — a wrong-but-adjacent rule firing would still look like success from the CSV
+alone, same failure mode rule 100001 masked for cmdi).
+
+**Next steps**: (1) sanity-check xss/traversal/bruteforce with `--n 1 --debug` each; (2) clear
+or archive `step4-test/dataset_con_ia.csv` before real batches — it currently still holds the
+20 failed timeout rows from before any of the above fixes; (3) run the real
+`--ruta firma --ataque sqli --n 20` (and other attack types) batches; (4) `--ruta flujo`
+(CICIDS2017replay) hasn't been touched this round — untested against the current pipeline.
+
 ### Root-level integration guides
 
 `azure-metasploitable.md`, `gcp-dvwa.md`, `dvwa.md` document connecting additional attack
@@ -154,8 +231,30 @@ current blockers — check it for the latest known state before assuming somethi
   the container **does not** reliably pick up the change on macOS Docker Desktop (stale
   bind-mount inode). Use `docker compose up -d --force-recreate wazuh.manager` instead.
 - The default SQLi rule (100001) only matches URLs containing
-  `select|union|insert|drop|delete|update|cast|convert|declare|exec` — the classic
-  `1' OR '1'='1` bypass does **not** trigger it. Use a UNION-style payload for testing.
+  `select|union|insert|drop|delete|update|cast|convert|declare|exec[^/]` (the `[^/]` on `exec`
+  is a 2026-07-24 fix — the bare word `exec` matched DVWA's own `/vulnerabilities/exec/` path,
+  misclassifying every command-injection request as SQLi and permanently shadowing rule
+  100004; see Step 4 section above). The classic `1' OR '1'='1` bypass does **not** trigger
+  100001 either — use a UNION-style payload for testing.
+- `<rules_group>` in `ossec.conf`'s `<active-response>` must name the thesis's own rule groups
+  (`sqli|xss|traversal|cmdi|bruteforce`), **not** the generic `attack` group — Wazuh's entire
+  built-in `0270-web_appsec_rules.xml` ruleset also carries group `attack`, so the broad form
+  fires the LLM+Tracecat pipeline on things like any plain POST request. Relatedly: a rule's
+  `<options>no_log</options>` only suppresses it from being written to `alerts.json` — it does
+  **not** suppress active-response dispatch, so a "silent" rule can still be firing your
+  automation.
+- `requests`' `params=` dict percent-encodes `/` to `%2F` when building a query string — if a
+  Wazuh `<url>` rule needs a literal `/` (e.g. `/bin/sh` in rule 100004) to survive into
+  Apache's access log unencoded, don't build that query param through `params=`; append a
+  hand-built query string directly to the URL instead (see `url_query_literal` in
+  `step4-test/run_experiment_con_ia.py`).
+- Docker Desktop on macOS collapses all host→container traffic to a single NAT IP
+  (`172.29.0.1` or `192.168.65.1`, inconsistently) — indistinguishable from a real attacker IP
+  to anything inside the container. A real `bloqueo_ip` response (Tracecat → Wazuh API →
+  `iptables DROP` inside the DVWA container) will therefore block the host's own test traffic,
+  not just the simulated attacker. `run_experiment_con_ia.py` auto-clears this after each
+  trial now; if testing manually, check `docker exec dvwa iptables -L INPUT -n -v` when DVWA
+  becomes unreachable from the host for no obvious reason.
 - `.env` files (`tesis-ciberseguridad/.env`, `tracecat/.env`) hold real `ANTHROPIC_API_KEY`/
   `GOOGLE_API_KEY` values, are gitignored now, but were committed in earlier history —
   rotating those keys is still an open item.
@@ -163,3 +262,7 @@ current blockers — check it for the latest known state before assuming somethi
   running; the standard recovery is re-touching `/var/ossec/etc/shared/ar.conf` and
   `client.keys` then `wazuh-control restart` (see README "Solución de problemas frecuentes"
   and `start.sh`'s health-wait loop).
+- `langchain-service` is built from a `Dockerfile` (`build:` context), not bind-mounted —
+  editing `langchain-service/app/main.py` needs
+  `docker compose up -d --build --force-recreate langchain-service`, not just
+  `--force-recreate`, or the change won't take effect.

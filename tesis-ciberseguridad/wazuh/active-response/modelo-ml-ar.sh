@@ -29,6 +29,7 @@
 
 import sys
 import os
+import re
 import json
 import urllib.request
 import urllib.error
@@ -36,6 +37,25 @@ from datetime import datetime, timezone
 
 PIPELINE_URL = "http://langchain-service:8001/alerta-web"
 LOG_FILE = "/var/ossec/logs/active-response/modelo-ml-ar.log"
+
+# Wazuh emite el timestamp de alerta como "...HH:MM:SS.mmm+HHMM" (offset SIN
+# dos puntos, ej. "2026-07-24T04:37:30.484+0000"), nunca con sufijo "Z".
+# datetime.fromisoformat() en Python <3.11 (este script corre bajo Python
+# 3.8 dentro del contenedor wazuh-manager) exige el offset CON dos puntos
+# ("+00:00") y no acepta "+0000" -- por eso el parseo fallaba en silencio
+# en cada invocacion (ValueError atrapado por un "except: pass" que dejaba
+# sobrevivir el default detection_ms=0.0, ver mas abajo). El .replace("Z", ...)
+# que habia antes no arreglaba nada: Wazuh nunca manda "Z", asi que ese
+# replace siempre era un no-op.
+_OFFSET_SIN_DOSPUNTOS_RE = re.compile(r"^(.*[+-]\d{2})(\d{2})$")
+
+
+def _parsear_alert_ts(ts_raw: str) -> datetime:
+    ts = ts_raw.strip().replace("Z", "+00:00")
+    m = _OFFSET_SIN_DOSPUNTOS_RE.match(ts)
+    if m:
+        ts = f"{m.group(1)}:{m.group(2)}"
+    return datetime.fromisoformat(ts)
 
 
 def log(msg: str) -> None:
@@ -74,14 +94,17 @@ def main() -> int:
     # Sirve como proxy de MTTD para la ruta de detección por firma
     # (el análisis semántico + despacho a Tracecat determinan el MTTR).
     detection_ms = 0.0
+    ahora_dt = datetime.now(timezone.utc)
     if alert_ts_raw:
         try:
-            alert_dt = datetime.fromisoformat(alert_ts_raw.replace("Z", "+00:00"))
-            detection_ms = round(
-                (datetime.now(timezone.utc) - alert_dt).total_seconds() * 1000, 2
-            )
-        except ValueError:
-            pass
+            alert_dt = _parsear_alert_ts(alert_ts_raw)
+            detection_ms = round((ahora_dt - alert_dt).total_seconds() * 1000, 2)
+        except ValueError as e:
+            # No lo dejamos morir en silencio: sin este log, un timestamp
+            # sin parsear es indistinguible de una latencia real de 0.0ms.
+            log(f"WARN: no se pudo parsear alert_ts_raw='{alert_ts_raw}': {e}")
+    else:
+        log("WARN: 'timestamp' vacío o ausente en parameters.alert")
 
     payload = {
         "alerta_id": alerta_id,
@@ -98,7 +121,8 @@ def main() -> int:
     log(
         f"Alerta recibida: {alerta_id} regla={payload['rule_id']} "
         f"nivel={payload['rule_level']} src_ip={payload['src_ip']} "
-        f"detection_ms={detection_ms}"
+        f"detection_ms={detection_ms} alert_ts={alert_ts_raw} "
+        f"ar_recibido_ts={ahora_dt.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3]}Z"
     )
 
     req = urllib.request.Request(

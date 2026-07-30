@@ -8,7 +8,12 @@
   <!-- ─── SQL Injection ──────────────────────────────────── -->
   <rule id="100001" level="10">
     <if_group>web</if_group>
-    <url>select|union|insert|drop|delete|update|cast|convert|declare|exec</url>
+    <!-- "exec" solo si NO esta seguido de "/" -- evita que cualquier
+         request a /vulnerabilities/exec/ (la pagina de Command Injection
+         de DVWA) se clasifique como SQLi por el mero nombre de la ruta,
+         sin importar el payload. Sigue matcheando usos reales de
+         inyeccion (exec(, exec , exec=, etc). -->
+    <url>select|union|insert|drop|delete|update|cast|convert|declare|exec[^/]</url>
     <description>Posible SQL Injection detectado en solicitud HTTP</description>
     <group>sqli,attack,</group>
   </rule>

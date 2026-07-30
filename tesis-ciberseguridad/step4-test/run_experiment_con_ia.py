@@ -26,9 +26,9 @@ objetivos que no sean de tu propiedad/laboratorio.
 
 import argparse
 import csv
-import json
 import os
 import re
+import subprocess
 import time
 import uuid
 from datetime import datetime, timezone
@@ -41,21 +41,41 @@ CONFIG = {
     # DVWA (ruta firma)
     "dvwa_base_url": "http://localhost:8080",
     "dvwa_cookie": {"PHPSESSID": "lq4qbiq5agrjrjm4gad5m7a884", "security": "low"},
+    # El port-forward host->contenedor de DVWA en Docker Desktop (macOS) puede
+    # tardar bastante mas de 5s de forma intermitente aunque el request
+    # termine llegando -- con un timeout corto se descartan disparos que en
+    # realidad si generan la alerta (falso "request fallo" cuando el problema
+    # es solo de latencia del proxy de red, no de DVWA en si).
+    "dvwa_request_timeout_s": 15,
 
-    # langchain-service (ambas rutas)
+    # langchain-service (ruta flujo)
     "langchain_base_url": "http://localhost:8001",
-    "endpoint_alerta_web": "/alerta-web",   # ruta firma: solo lectura de logs, no se llama directo
-    "endpoint_pipeline": "/pipeline",       # ruta flujo: se llama directo, responde sincronico
+    "endpoint_pipeline": "/pipeline",
 
-    # Logs a inspeccionar para la ruta "firma" (ajustar rutas reales del entorno)
-    "wazuh_ar_log": "/var/ossec/logs/active-responses.log",
-    "langchain_log": os.path.expanduser(
-        "~/Documents/MAESTRIA_2026/modelo/tesis-ciberseguridad/langchain-service/logs/pipeline.log"
-    ),
+    # Log real de mttd/mttr para la ruta "firma": lo escribe
+    # wazuh/active-response/modelo-ml-ar.sh DENTRO del contenedor
+    # wazuh-manager, en el volumen Docker nombrado "wazuh-manager-logs"
+    # (ver docker-compose.yml) que NO esta bindeado al host -- no existe
+    # como archivo accesible directamente desde este script, hay que leerlo
+    # via `docker exec`. langchain-service en si no escribe ningun log a
+    # archivo: mttd_ms/mttr_ms solo existen en el cuerpo JSON de su
+    # respuesta HTTP a modelo-ml-ar.sh, que a su vez los vuelca en la misma
+    # linea "Resultado:" de este log -- por eso una sola fuente alcanza
+    # para ambas metricas.
+    "wazuh_manager_container": "wazuh-manager",
+    "wazuh_ar_log_path": "/var/ossec/logs/active-response/modelo-ml-ar.log",
+    "wazuh_ar_log_tail_lines": 200,
+
+    # Contenedor donde bloqueo-ip-tesis.sh aplica el DROP real de iptables
+    # cuando el playbook es bloqueo_ip (ver _limpiar_bloqueo_ip).
+    "dvwa_container": "dvwa",
+    # Cuanto esperar (polling) a que Tracecat aplique ese DROP antes de
+    # revertirlo -- el despacho a Tracecat es asincrono respecto a mttr.
+    "bloqueo_ip_cleanup_wait_s": 30,
 
     # Ventana maxima de espera (segundos) para que aparezca el resultado en logs
     "timeout_s": 30,
-    "poll_interval_s": 0.5,
+    "poll_interval_s": 1.0,
 
     # Pausa entre corridas para no saturar el pipeline / sesgar MTTD por carga
     "sleep_between_trials_s": 3,
@@ -89,8 +109,16 @@ def append_row(path, row):
 # Ajustar segun la version/config real de la DVWA del laboratorio.
 PAYLOADS_DVWA = {
     "sqli": {
+        # OJO: el clasico bypass 1' OR '1'='1 NO dispara la regla 100001
+        # (solo matchea select|union|insert|drop|delete|update|cast|
+        # convert|declare|exec en la URL, ver local_rules.xml) -- con ese
+        # payload el ataque llega a DVWA pero Wazuh nunca genera alerta,
+        # asi que ninguna corrida puede terminar en status=ok. Se usa un
+        # UNION-based que si matchea y ademas exfiltra credenciales reales
+        # (columnas user, password de la tabla users, esquema DVWA v1.10).
         "path": "/vulnerabilities/sqli/",
-        "params": {"id": "1' OR '1'='1", "Submit": "Submit"},
+        "params": {"id": "1' UNION SELECT user, password FROM users-- -",
+                   "Submit": "Submit"},
         "method": "GET",
     },
     "xss": {
@@ -104,8 +132,27 @@ PAYLOADS_DVWA = {
         "method": "GET",
     },
     "cmdi": {
+        # DVWA's vulnerabilities/exec/source/low.php solo procesa el
+        # formulario si isset($_POST['Submit']) -- Submit debe ir en el
+        # body -- pero lee el comando via $_REQUEST['ip'], que tambien
+        # acepta querystring. Apache NUNCA loguea el body de un POST (ver
+        # decoder web-accesslog: solo parsea la linea de request "METHOD
+        # /path?query HTTP/1.1"), asi que un 'ip' mandado por body es
+        # invisible para cualquier regla de Wazuh basada en <url> -- por
+        # eso 'ip' va en la querystring y solo 'Submit' en el body.
+        #
+        # OJO: no alcanza con pasar 'ip' via params= (dict) -- requests
+        # url-encodea "/" a "%2F" al armar la querystring desde un dict,
+        # y la regla 100004 busca el string LITERAL "/bin/sh" (sin
+        # encodear) contra la URL cruda tal como Apache la logueo. Con
+        # params= el payload llega a DVWA igual (PHP decodifica %2F sin
+        # problema) pero Wazuh nunca ve "/bin/sh" y la regla no dispara.
+        # Por eso 'ip' va como string ya armado (url_query_literal), con
+        # espacios escapados a %20 pero las barras de /bin/sh sin tocar,
+        # para que sobrevivan literales en el access log.
         "path": "/vulnerabilities/exec/",
-        "params": {"ip": "127.0.0.1; cat /etc/passwd", "Submit": "Submit"},
+        "url_query_literal": "ip=127.0.0.1;%20/bin/sh%20-c%20id",
+        "params": {"Submit": "Submit"},
         "method": "POST",
     },
     "bruteforce": {
@@ -122,16 +169,27 @@ def disparar_ataque_dvwa(tipo_ataque):
     de disparo (T0), que se usa para correlacionar con los logs despues."""
     cfg = PAYLOADS_DVWA[tipo_ataque]
     url = CONFIG["dvwa_base_url"] + cfg["path"]
+    # url_query_literal (si existe) se pega tal cual a la URL -- a
+    # diferencia de params=, esto NO pasa por el url-encoder de requests,
+    # asi que caracteres como "/" llegan literales al access log de Apache
+    # (necesario para que las reglas de Wazuh basadas en <url> los vean).
+    query_literal = cfg.get("url_query_literal")
+    if query_literal:
+        url = f"{url}?{query_literal}"
     n_reps = cfg.get("repetir", 1)
     t0 = time.time()
     for _ in range(n_reps):
         try:
             if cfg["method"] == "GET":
                 requests.get(url, params=cfg["params"],
-                             cookies=CONFIG["dvwa_cookie"], timeout=5)
+                             cookies=CONFIG["dvwa_cookie"],
+                             timeout=CONFIG["dvwa_request_timeout_s"])
             else:
+                # 'params' (ademas de lo que ya haya en url_query_literal)
+                # va en el body del POST.
                 requests.post(url, data=cfg["params"],
-                              cookies=CONFIG["dvwa_cookie"], timeout=5)
+                              cookies=CONFIG["dvwa_cookie"],
+                              timeout=CONFIG["dvwa_request_timeout_s"])
         except requests.RequestException as e:
             # No abortamos: si el ataque parcialmente no llego, se marcara
             # status=fail mas abajo si tampoco aparece en logs.
@@ -139,93 +197,209 @@ def disparar_ataque_dvwa(tipo_ataque):
     return t0
 
 
-def leer_resultado_logs(t0, tipo_ataque, timeout_s, poll_interval_s):
-    """
-    Espera y parsea el log de active-response de Wazuh y el log de
-    langchain-service para extraer mttd_ms y mttr_ms de la corrida disparada
-    en t0. Asume que ambos procesos ya escriben entradas JSON con un campo
-    de timestamp que permite correlacionar por cercania temporal a t0
-    (ajustar el parseo si el formato real difiere).
-    """
+# modelo-ml-ar.sh emite, en una sola linea de texto (no JSON), tanto mttd
+# como mttr una vez que langchain-service respondio:
+#   [2026-07-24T03:05:16Z] Resultado: playbook=bloqueo_ip mttd=0.0ms mttr=8769.59ms
+# La linea "Alerta recibida:" que la precede trae el src_ip -- se necesita
+# para poder revertir el bloqueo real de IP que dispara el playbook
+# bloqueo_ip (ver _limpiar_bloqueo_ip).
+LINEA_RESULTADO_RE = re.compile(
+    r"^\[(?P<ts>[^\]]+)\]\s+Resultado:\s+playbook=(?P<playbook>\S+)\s+"
+    r"mttd=(?P<mttd>[\d.]+)ms\s+mttr=(?P<mttr>[\d.]+)ms"
+)
+LINEA_ALERTA_RECIBIDA_RE = re.compile(
+    r"^\[(?P<ts>[^\]]+)\]\s+Alerta recibida:.*\bsrc_ip=(?P<src_ip>\S+)"
+)
+
+
+def _parsear_ts_ar(ts_str):
+    """Formato emitido por modelo-ml-ar.sh: '%Y-%m-%dT%H:%M:%SZ' (UTC)."""
+    return (datetime.strptime(ts_str, "%Y-%m-%dT%H:%M:%SZ")
+            .replace(tzinfo=timezone.utc).timestamp())
+
+
+def _leer_lineas_ar_log(debug=False):
+    """Lee las ultimas N lineas del log de modelo-ml-ar.sh. Ese archivo vive
+    DENTRO del contenedor wazuh-manager, en un volumen Docker nombrado sin
+    bind-mount al host (ver CONFIG) -- no hay forma de abrirlo con open(),
+    se lee via `docker exec`."""
+    cmd = [
+        "docker", "exec", CONFIG["wazuh_manager_container"],
+        "tail", "-n", str(CONFIG["wazuh_ar_log_tail_lines"]),
+        CONFIG["wazuh_ar_log_path"],
+    ]
+    try:
+        resultado = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    except (subprocess.SubprocessError, OSError) as e:
+        if debug:
+            print(f"    [debug] fallo al ejecutar '{' '.join(cmd)}': {e}")
+        return []
+
+    if resultado.returncode != 0:
+        if debug:
+            print(f"    [debug] docker exec devolvio codigo {resultado.returncode}: "
+                  f"{resultado.stderr.strip()}")
+        return []
+
+    lineas = resultado.stdout.splitlines()
+    if debug:
+        print(f"    [debug] leidas {len(lineas)} lineas de "
+              f"{CONFIG['wazuh_manager_container']}:{CONFIG['wazuh_ar_log_path']}")
+    return lineas
+
+
+def _buscar_resultado_ar(t0, ventana_s=60, debug=False):
+    """Busca la linea 'Resultado:' mas cercana y posterior a t0, dentro de
+    la ventana. mttd y mttr vienen juntos en esa misma linea; el src_ip se
+    saca de la linea 'Alerta recibida:' mas cercana que la precede (misma
+    invocacion del active-response)."""
+    lineas = _leer_lineas_ar_log(debug=debug)
+    candidatos = []
+
+    for idx, linea in enumerate(lineas):
+        m = LINEA_RESULTADO_RE.search(linea)
+        if not m:
+            continue
+        try:
+            ts_epoch = _parsear_ts_ar(m.group("ts"))
+        except ValueError:
+            if debug:
+                print(f"    [debug] timestamp invalido, se descarta: {linea.strip()}")
+            continue
+
+        if ts_epoch < t0 - 2:
+            continue  # linea vieja, de antes de este disparo
+        if ts_epoch > t0 + ventana_s:
+            if debug:
+                print(f"    [debug] linea fuera de ventana "
+                      f"(+{ts_epoch - t0:.1f}s > {ventana_s}s), se descarta: "
+                      f"{linea.strip()}")
+            continue
+        candidatos.append((ts_epoch, idx, m))
+
+    if not candidatos:
+        if debug:
+            print(f"    [debug] ninguna linea 'Resultado:' matcheo dentro de "
+                  f"[t0-2, t0+{ventana_s}]s (t0={t0:.3f})")
+        return None, None, None, None
+
+    ts_epoch, idx, m = min(candidatos, key=lambda c: c[0])
+    mttd_ms = float(m.group("mttd"))
+    mttr_ms = float(m.group("mttr"))
+    playbook = m.group("playbook")
+
+    src_ip = None
+    for linea_prev in reversed(lineas[:idx]):
+        m_alerta = LINEA_ALERTA_RECIBIDA_RE.search(linea_prev)
+        if m_alerta:
+            src_ip = m_alerta.group("src_ip")
+            break
+
+    if debug:
+        print(f"    [debug] match: ts={m.group('ts')} playbook={playbook} "
+              f"mttd={mttd_ms}ms mttr={mttr_ms}ms src_ip={src_ip}")
+    return mttd_ms, mttr_ms, playbook, src_ip
+
+
+def _limpiar_bloqueo_ip(src_ip, debug=False):
+    """Revierte el DROP de iptables que bloqueo-ip-tesis.sh aplica dentro
+    del propio contenedor DVWA cuando el playbook es bloqueo_ip.
+
+    Necesario porque el trafico de prueba (este script) y el 'atacante'
+    simulado salen de la misma maquina: Docker Desktop en macOS enruta el
+    trafico host->contenedor con una IP de NAT (172.29.0.1 / 192.168.65.1)
+    que es indistinguible de una IP de atacante real. Sin este cleanup, la
+    primera corrida que dispare bloqueo_ip deja bloqueado al propio host y
+    todas las corridas siguientes de la tanda fallarian por timeout (no por
+    ningun problema del pipeline, sino porque el bloqueo ya aplicado se lo
+    impide). En produccion el atacante real tendria una IP distinta a la
+    del analista, asi que este auto-unblock no maquilla la metrica: mttr ya
+    se capturo con el bloqueo realmente aplicado, esto solo evita que el
+    laboratorio se bloquee a si mismo entre corridas.
+
+    El despacho a Tracecat (y por lo tanto la aplicacion real del DROP) es
+    asincrono respecto a la linea 'Resultado:' -- mttr se captura cuando
+    langchain-service responde, pero Tracecat todavia no termino de llamar
+    a la API de Wazuh para ejecutar bloqueo-ip-tesis.sh en el agente DVWA.
+    Por eso se hace polling de la regla en vez de un solo intento de borrado
+    inmediato (que casi siempre llega demasiado temprano y no encuentra
+    nada que borrar)."""
+    if not src_ip or src_ip in ("N/A", ""):
+        return
+
+    check_cmd = ["docker", "exec", CONFIG["dvwa_container"],
+                 "iptables", "-C", "INPUT", "-s", src_ip, "-j", "DROP"]
+    delete_cmd = ["docker", "exec", CONFIG["dvwa_container"],
+                  "iptables", "-D", "INPUT", "-s", src_ip, "-j", "DROP"]
+    max_wait_s = CONFIG["bloqueo_ip_cleanup_wait_s"]
+    deadline = time.time() + max_wait_s
+
+    if debug:
+        print(f"    [debug] esperando hasta {max_wait_s}s a que Tracecat aplique "
+              f"el DROP real para {src_ip} (el despacho es asincrono, llega "
+              f"despues de que mttr ya se capturo)")
+
+    while time.time() < deadline:
+        try:
+            chk = subprocess.run(check_cmd, capture_output=True, text=True, timeout=10)
+        except (subprocess.SubprocessError, OSError) as e:
+            if debug:
+                print(f"    [debug] fallo al chequear regla DROP para {src_ip}: {e}")
+            return
+        if chk.returncode == 0:
+            try:
+                subprocess.run(delete_cmd, capture_output=True, text=True, timeout=10)
+            except (subprocess.SubprocessError, OSError) as e:
+                if debug:
+                    print(f"    [debug] fallo al limpiar bloqueo_ip para {src_ip}: {e}")
+                return
+            if debug:
+                print(f"    [debug] regla DROP para {src_ip} removida de "
+                      f"{CONFIG['dvwa_container']}")
+            return
+        time.sleep(1.0)
+
+    if debug:
+        print(f"    [debug] no aparecio ninguna regla DROP para {src_ip} en "
+              f"{CONFIG['dvwa_container']} dentro de {max_wait_s}s -- puede que "
+              f"Tracecat no la haya aplicado todavia, o que TRACECAT_WEBHOOK_URL "
+              f"no este configurada")
+
+
+def leer_resultado_logs(t0, tipo_ataque, timeout_s, poll_interval_s, debug=False):
+    """Hace polling sobre el log de modelo-ml-ar.sh (dentro de wazuh-manager)
+    hasta encontrar la linea 'Resultado:' de la corrida disparada en t0, o
+    hasta agotar timeout_s. Si el playbook resultante fue bloqueo_ip,
+    revierte el DROP de iptables para que la siguiente corrida no quede
+    bloqueada (ver _limpiar_bloqueo_ip)."""
     deadline = time.time() + timeout_s
     mttd_ms = None
     mttr_ms = None
+    playbook = None
+    src_ip = None
+    intento = 0
 
     while time.time() < deadline and (mttd_ms is None or mttr_ms is None):
-        # --- 1) mttd desde el log de active-response de Wazuh ---
-        if mttd_ms is None and os.path.isfile(CONFIG["wazuh_ar_log"]):
-            mttd_ms = _buscar_mttd_wazuh(CONFIG["wazuh_ar_log"], t0)
-
-        # --- 2) mttr desde el log de langchain-service (analisis LLM + Tracecat) ---
-        if mttr_ms is None and os.path.isfile(CONFIG["langchain_log"]):
-            mttr_ms = _buscar_mttr_langchain(CONFIG["langchain_log"], t0)
-
+        intento += 1
+        if debug:
+            print(f"  [debug] intento {intento} (t+{time.time() - t0:.1f}s desde disparo)")
+        mttd_ms, mttr_ms, playbook, src_ip = _buscar_resultado_ar(t0, debug=debug)
         if mttd_ms is None or mttr_ms is None:
             time.sleep(poll_interval_s)
+
+    if playbook == "bloqueo_ip" and src_ip:
+        if debug:
+            print(f"  [debug] playbook=bloqueo_ip detectado, limpiando DROP de {src_ip}")
+        _limpiar_bloqueo_ip(src_ip, debug=debug)
 
     return mttd_ms, mttr_ms
 
 
-def _buscar_mttd_wazuh(log_path, t0, ventana_s=30):
-    """Busca la ultima linea del log de AR posterior a t0 dentro de la ventana.
-    Se asume que el script modelo-ml-ar.sh loguea un JSON con 'alert_time' y
-    'ar_received_time' en epoch. Ajustar la clave/formato al log real."""
-    try:
-        with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
-            lineas = f.readlines()[-200:]  # solo las ultimas, por performance
-    except OSError:
-        return None
-
-    for linea in reversed(lineas):
-        m = re.search(r"\{.*\}", linea)
-        if not m:
-            continue
-        try:
-            data = json.loads(m.group(0))
-        except json.JSONDecodeError:
-            continue
-        alert_time = data.get("alert_time") or data.get("timestamp")
-        ar_time = data.get("ar_received_time")
-        if alert_time is None or ar_time is None:
-            continue
-        if alert_time >= t0 - 1 and alert_time <= t0 + ventana_s:
-            return round((ar_time - alert_time) * 1000, 2)
-    return None
-
-
-def _buscar_mttr_langchain(log_path, t0, ventana_s=60):
-    """Busca en el log de langchain-service la entrada correspondiente al
-    analisis + despacho a Tracecat disparado despues de t0. Se asume que el
-    servicio loguea un JSON con 'received_time' y 'dispatch_done_time' (epoch)
-    por cada alerta procesada via /alerta-web. Ajustar al formato real."""
-    try:
-        with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
-            lineas = f.readlines()[-200:]
-    except OSError:
-        return None
-
-    for linea in reversed(lineas):
-        m = re.search(r"\{.*\}", linea)
-        if not m:
-            continue
-        try:
-            data = json.loads(m.group(0))
-        except json.JSONDecodeError:
-            continue
-        recv = data.get("received_time")
-        done = data.get("dispatch_done_time")
-        if recv is None or done is None:
-            continue
-        if recv >= t0 - 1 and recv <= t0 + ventana_s:
-            return round((done - t0) * 1000, 2)
-    return None
-
-
-def correr_trial_firma(tipo_ataque):
+def correr_trial_firma(tipo_ataque, debug=False):
     trial_id = str(uuid.uuid4())[:8]
     t0 = disparar_ataque_dvwa(tipo_ataque)
     mttd_ms, mttr_ms = leer_resultado_logs(
-        t0, tipo_ataque, CONFIG["timeout_s"], CONFIG["poll_interval_s"])
+        t0, tipo_ataque, CONFIG["timeout_s"], CONFIG["poll_interval_s"], debug=debug)
 
     if mttd_ms is None or mttr_ms is None:
         return {
@@ -311,6 +485,10 @@ def main():
     ap.add_argument("--n", type=int, required=True, help="numero de repeticiones")
     ap.add_argument("--dataset", help="ruta al CSV de CICIDS2017 (solo ruta=flujo)")
     ap.add_argument("--output", default=CONFIG["output_csv"])
+    ap.add_argument("--debug", action="store_true",
+                     help="en cada intento de polling, imprime que archivo/comando "
+                          "se esta leyendo, cuantas lineas se parsearon, y por que "
+                          "una entrada no matcheo")
     args = ap.parse_args()
 
     if args.ruta == "firma" and args.ataque not in PAYLOADS_DVWA:
@@ -326,7 +504,7 @@ def main():
 
     for i in range(args.n):
         if args.ruta == "firma":
-            fila_result = correr_trial_firma(args.ataque)
+            fila_result = correr_trial_firma(args.ataque, debug=args.debug)
         else:
             if i >= len(filas):
                 print("  [info] se agotaron las filas disponibles del dataset, deteniendo.")

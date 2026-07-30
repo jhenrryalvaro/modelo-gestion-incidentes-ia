@@ -138,6 +138,8 @@ PLAYBOOK_PATTERN = re.compile(
 
 
 def extraer_playbook(analisis_texto: str) -> str:
+    if not analisis_texto:
+        return "ninguno"
     match = PLAYBOOK_PATTERN.search(analisis_texto)
     if match:
         return match.group(1).lower()
