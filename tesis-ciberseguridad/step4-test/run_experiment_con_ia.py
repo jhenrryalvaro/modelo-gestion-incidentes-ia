@@ -12,16 +12,28 @@ Cubre las dos rutas ya construidas en los Pasos 1-3:
 
 Salida: un CSV incremental (se escribe fila por fila, no al final) con el
 esquema:
-  trial_id, tipo_ataque, condicion, ruta, mttd_ms, mttr_ms, timestamp, status, detalle
+  trial_id, tipo_ataque, condicion, ruta, target, mttd_ms, mttr_ms, timestamp, status, detalle
 
 Uso:
   python run_experiment_con_ia.py --ruta firma  --ataque sqli --n 20
+  python run_experiment_con_ia.py --ruta firma  --ataque sqli --n 20 --target gcp
+  python run_experiment_con_ia.py --ruta firma  --ataque sqli --n 20 --target azure
   python run_experiment_con_ia.py --ruta flujo  --ataque portscan --n 50 --dataset cicids2017.csv
 
 IMPORTANTE: revisar y ajustar la seccion CONFIG antes de ejecutar. Los ataques
-de la ruta "firma" se disparan contra la instancia DVWA propia del laboratorio
-(~/Documents/MAESTRIA_2026/modelo/tesis-ciberseguridad/) — no usar contra
-objetivos que no sean de tu propiedad/laboratorio.
+de la ruta "firma" se disparan contra instancias DVWA propias del laboratorio:
+la local (docker-compose, ~/Documents/MAESTRIA_2026/modelo/tesis-ciberseguridad/)
+o las VMs de GCP/Azure enlazadas como agentes Wazuh via Tailscale (ver
+gcp-dvwa.md / azure-metasploitable.md en la raiz del repo) — seleccionable con
+--target. No usar contra objetivos que no sean de tu propiedad/laboratorio.
+
+NOTA sobre --target gcp/azure: requiere que TARGETS_DVWA (mas abajo) tenga un
+PHPSESSID valido de una sesion ya logueada (security=low) en esa instancia
+especifica de DVWA -- las cookies de sesion no son compartidas entre
+instancias. Y el CSV de salida ahora incluye una columna "target": si vas a
+seguir escribiendo en un dataset_con_ia.csv generado por una version anterior
+de este script (sin esa columna), usa --output con un archivo nuevo en vez de
+mezclar filas con esquemas distintos en el mismo CSV.
 """
 
 import argparse
@@ -38,14 +50,15 @@ import requests
 # ============================== CONFIG ======================================
 
 CONFIG = {
-    # DVWA (ruta firma)
-    "dvwa_base_url": "http://localhost:8080",
-    "dvwa_cookie": {"PHPSESSID": "lq4qbiq5agrjrjm4gad5m7a884", "security": "low"},
-    # El port-forward host->contenedor de DVWA en Docker Desktop (macOS) puede
-    # tardar bastante mas de 5s de forma intermitente aunque el request
-    # termine llegando -- con un timeout corto se descartan disparos que en
-    # realidad si generan la alerta (falso "request fallo" cuando el problema
-    # es solo de latencia del proxy de red, no de DVWA en si).
+    # DVWA (ruta firma) -- ver TARGETS_DVWA mas abajo para las variantes
+    # local/gcp/azure. "dvwa_target" es el default si no se pasa --target.
+    "dvwa_target": "local",
+    # El port-forward host->contenedor de DVWA en Docker Desktop (macOS), o la
+    # latencia extra de la ruta Tailscale hacia GCP/Azure, pueden tardar
+    # bastante mas de 5s de forma intermitente aunque el request termine
+    # llegando -- con un timeout corto se descartan disparos que en realidad
+    # si generan la alerta (falso "request fallo" cuando el problema es solo
+    # de latencia de red, no del servidor DVWA en si).
     "dvwa_request_timeout_s": 15,
 
     # langchain-service (ruta flujo)
@@ -81,10 +94,75 @@ CONFIG = {
     "sleep_between_trials_s": 3,
 
     "output_csv": "dataset_con_ia.csv",
+
+    # src_ip esperados para trafico propio del experimento -- cualquier linea
+    # "Resultado:" cuyo src_ip precedente no este en esta lista se descarta
+    # (no se toma como resultado del trial), aunque caiga dentro de la
+    # ventana de tiempo. Necesario porque las VMs de GCP/Azure tienen IP
+    # publica y reciben trafico real de internet (escaneos automatizados) que
+    # tambien dispara las mismas reglas de Wazuh -- sin este filtro, un
+    # escaneo random que caiga dentro de la ventana de un trial se le
+    # atribuiria como si fuera el resultado de ESE trial, contaminando
+    # mttd/mttr silenciosamente. Ver hallazgo 2026-08-02 (bot con
+    # user-agent "libredtail-http" contra dvwa-gcp-new).
+    "ips_trafico_propio": {
+        "172.29.0.1",     # NAT de Docker Desktop (macOS), ruta host->contenedor local
+        "192.168.65.1",   # idem, la otra IP de NAT que usa Docker Desktop
+        "100.92.118.44",  # IP Tailscale de este laptop (trafico hacia gcp/azure)
+    },
 }
 
-CSV_FIELDS = ["trial_id", "tipo_ataque", "condicion", "ruta", "mttd_ms",
-              "mttr_ms", "timestamp", "status", "detalle"]
+# Instancias DVWA disponibles para la ruta "firma". "local" es la instancia
+# docker-compose de este repo; "gcp"/"azure" son las VMs enlazadas como
+# agentes Wazuh via Tailscale (ver gcp-dvwa.md / azure-metasploitable.md).
+# Cada instancia tiene su propia sesion autenticada -- PHPSESSID NO se
+# comparte entre ellas, hay que loguearse (security=low) en cada una y pegar
+# aqui la cookie de esa sesion especifica antes de correr --target gcp/azure.
+TARGETS_DVWA = {
+    "local": {
+        "base_url": "http://localhost:8080",
+        "cookie": {"PHPSESSID": "lq4qbiq5agrjrjm4gad5m7a884", "security": "low"},
+    },
+    "gcp": {
+        # IP Tailscale de dvwa-gcp-new (ver gcp-dvwa.md). DVWA corre en un
+        # contenedor Docker (vulnerables/web-dvwa), arreglado el 2026-08-02:
+        # el usuario MySQL 'dvwa' no existia (recreado a mano), 'dvwa-db' no
+        # resolvia (alias agregado a /etc/hosts del contenedor), y el
+        # contenedor no tenia el log de Apache accesible desde el host (sin
+        # bind mount) -- en vez de recrear el contenedor (se hubiera perdido
+        # la BD recien arreglada), se streamea con
+        # `docker exec dvwa tail -F /var/log/apache2/access.log` hacia
+        # /opt/dvwa-logs/access.log en el host, agregado como <localfile> al
+        # agente Wazuh nativo de esa VM. Verificado end-to-end con sqli real
+        # (regla 100001, mttd/mttr capturados).
+        "base_url": "http://100.94.113.52",
+        "cookie": {"PHPSESSID": "j48mlqvp029dkk6fk59jvrkcs5", "security": "low"},
+    },
+    "azure": {
+        # IP Tailscale de vm-metasploitable (ver azure-metasploitable.md).
+        # DVWA corre en un contenedor Docker (vulnerables/web-dvwa) desplegado
+        # el 2026-07-30 -- la VM en si es Ubuntu limpio, DVWA no viene con la
+        # imagen original de Metasploitable. Log de Apache montado en
+        # /opt/dvwa-logs del host y agregado como <localfile> al agente Wazuh
+        # nativo de esa VM (ya registrado como "vm-metasploitable").
+        # IMPORTANTE (2026-08-02): el agente se quedaba en Pending para
+        # siempre usando UDP/1514 -- diagnosticado como una ruta asimetrica
+        # via relay de Tailscale + NAT de Docker Desktop (el manager SI
+        # recibia y respondia los paquetes del agente, confirmado con tcpdump
+        # en ambos lados, pero la respuesta nunca volvia a la VM). Arreglado
+        # cambiando el protocolo cliente-manager a TCP en ambos lados: manager
+        # (wazuh/config/ossec.conf, <remote><protocol>tcp,udp</protocol>,
+        # requiere --force-recreate wazuh.manager) y agente
+        # (/var/ossec/etc/ossec.conf en la VM, <server><protocol>tcp</protocol>,
+        # requiere systemctl restart wazuh-agent). El puerto 1514/tcp ya
+        # estaba mapeado en docker-compose.yml, no hizo falta tocarlo.
+        "base_url": "http://100.111.252.76",
+        "cookie": {"PHPSESSID": "qqrhf4fi5i4q98ddspkovhkbc7", "security": "low"},
+    },
+}
+
+CSV_FIELDS = ["trial_id", "tipo_ataque", "condicion", "ruta", "target",
+              "mttd_ms", "mttr_ms", "timestamp", "status", "detalle"]
 
 # =============================================================================
 
@@ -127,8 +205,17 @@ PAYLOADS_DVWA = {
         "method": "GET",
     },
     "traversal": {
+        # Mismo problema ya documentado para cmdi: requests url-encodea "/"
+        # a "%2F" al armar la querystring desde params= (dict), y la regla
+        # 100003 busca los strings LITERALES "../" o "etc/passwd" (sin
+        # encodear) contra la URL cruda tal como Apache la logueo. Con
+        # params= el payload llega a DVWA igual (PHP decodifica %2F sin
+        # problema, confirmado con HTTP 200) pero Wazuh nunca ve el patron y
+        # la regla no dispara -- verificado 2026-08-02, status=timeout hasta
+        # aplicar este fix. Por eso 'page' va como url_query_literal.
         "path": "/vulnerabilities/fi/",
-        "params": {"page": "../../../../etc/passwd"},
+        "url_query_literal": "page=../../../../etc/passwd",
+        "params": {},
         "method": "GET",
     },
     "cmdi": {
@@ -156,19 +243,33 @@ PAYLOADS_DVWA = {
         "method": "POST",
     },
     "bruteforce": {
+        # La regla 100006 es frequency-based: frequency="8" timeframe="60"
+        # (ver local_rules.xml) -- necesita AL MENOS 8 matches de la misma IP
+        # en 60s, no solo que el patron matchee una vez. Con repetir=5 (valor
+        # original) la regla nunca alcanza el umbral y el trial siempre da
+        # timeout -- verificado 2026-08-02, las 5 requests llegaban bien a
+        # DVWA (HTTP 200) pero Wazuh nunca disparaba. Subido a 10 (margen
+        # sobre el minimo de 8).
         "path": "/vulnerabilities/brute/",
         "params": {"username": "admin", "password": "wrongpass", "Login": "Login"},
         "method": "GET",
-        "repetir": 5,  # el bruteforce necesita varios intentos para disparar la regla
+        "repetir": 10,
+        "repetir_delay_s": 0.3,
     },
 }
 
 
-def disparar_ataque_dvwa(tipo_ataque):
-    """Envia el request(s) que genera la alerta en Wazuh. Devuelve el timestamp
-    de disparo (T0), que se usa para correlacionar con los logs despues."""
+def disparar_ataque_dvwa(tipo_ataque, target="local"):
+    """Envia el request(s) que genera la alerta en Wazuh contra la instancia
+    DVWA seleccionada (local/gcp/azure, ver TARGETS_DVWA). Devuelve el
+    timestamp de disparo (T0), que se usa para correlacionar con los logs
+    despues."""
+    if target not in TARGETS_DVWA:
+        raise SystemExit(f"Target '{target}' no definido en TARGETS_DVWA")
+    target_cfg = TARGETS_DVWA[target]
+
     cfg = PAYLOADS_DVWA[tipo_ataque]
-    url = CONFIG["dvwa_base_url"] + cfg["path"]
+    url = target_cfg["base_url"] + cfg["path"]
     # url_query_literal (si existe) se pega tal cual a la URL -- a
     # diferencia de params=, esto NO pasa por el url-encoder de requests,
     # asi que caracteres como "/" llegan literales al access log de Apache
@@ -177,18 +278,21 @@ def disparar_ataque_dvwa(tipo_ataque):
     if query_literal:
         url = f"{url}?{query_literal}"
     n_reps = cfg.get("repetir", 1)
+    repetir_delay_s = cfg.get("repetir_delay_s", 0)
     t0 = time.time()
-    for _ in range(n_reps):
+    for i in range(n_reps):
+        if i > 0 and repetir_delay_s:
+            time.sleep(repetir_delay_s)
         try:
             if cfg["method"] == "GET":
                 requests.get(url, params=cfg["params"],
-                             cookies=CONFIG["dvwa_cookie"],
+                             cookies=target_cfg["cookie"],
                              timeout=CONFIG["dvwa_request_timeout_s"])
             else:
                 # 'params' (ademas de lo que ya haya en url_query_literal)
                 # va en el body del POST.
                 requests.post(url, data=cfg["params"],
-                              cookies=CONFIG["dvwa_cookie"],
+                              cookies=target_cfg["cookie"],
                               timeout=CONFIG["dvwa_request_timeout_s"])
         except requests.RequestException as e:
             # No abortamos: si el ataque parcialmente no llego, se marcara
@@ -283,47 +387,74 @@ def _buscar_resultado_ar(t0, ventana_s=60, debug=False):
                   f"[t0-2, t0+{ventana_s}]s (t0={t0:.3f})")
         return None, None, None, None
 
-    ts_epoch, idx, m = min(candidatos, key=lambda c: c[0])
-    mttd_ms = float(m.group("mttd"))
-    mttr_ms = float(m.group("mttr"))
-    playbook = m.group("playbook")
+    # Se recorren los candidatos en orden cronologico y se descarta cualquiera
+    # cuyo src_ip no sea trafico propio (ver CONFIG["ips_trafico_propio"] y su
+    # comentario) -- las VMs con IP publica reciben escaneos reales de
+    # internet que tambien disparan estas reglas, y no queremos que un
+    # escaneo ajeno que caiga dentro de la ventana se atribuya al trial.
+    for ts_epoch, idx, m in sorted(candidatos, key=lambda c: c[0]):
+        src_ip = None
+        for linea_prev in reversed(lineas[:idx]):
+            m_alerta = LINEA_ALERTA_RECIBIDA_RE.search(linea_prev)
+            if m_alerta:
+                src_ip = m_alerta.group("src_ip")
+                break
 
-    src_ip = None
-    for linea_prev in reversed(lineas[:idx]):
-        m_alerta = LINEA_ALERTA_RECIBIDA_RE.search(linea_prev)
-        if m_alerta:
-            src_ip = m_alerta.group("src_ip")
-            break
+        if src_ip is not None and src_ip not in CONFIG["ips_trafico_propio"]:
+            if debug:
+                print(f"    [debug] descartado: src_ip={src_ip} no es trafico "
+                      f"propio (linea: {m.group(0)!r})")
+            continue
+
+        mttd_ms = float(m.group("mttd"))
+        mttr_ms = float(m.group("mttr"))
+        playbook = m.group("playbook")
+        if debug:
+            print(f"    [debug] match: ts={m.group('ts')} playbook={playbook} "
+                  f"mttd={mttd_ms}ms mttr={mttr_ms}ms src_ip={src_ip}")
+        return mttd_ms, mttr_ms, playbook, src_ip
 
     if debug:
-        print(f"    [debug] match: ts={m.group('ts')} playbook={playbook} "
-              f"mttd={mttd_ms}ms mttr={mttr_ms}ms src_ip={src_ip}")
-    return mttd_ms, mttr_ms, playbook, src_ip
+        print(f"    [debug] todos los candidatos dentro de la ventana tenian "
+              f"src_ip ajeno al trafico propio -- se descartan todos")
+    return None, None, None, None
 
 
-def _limpiar_bloqueo_ip(src_ip, debug=False):
-    """Revierte el DROP de iptables que bloqueo-ip-tesis.sh aplica dentro
-    del propio contenedor DVWA cuando el playbook es bloqueo_ip.
+def _limpiar_bloqueo_ip(src_ip, target="local", debug=False):
+    """Revierte el DROP de iptables que bloqueo-ip-tesis.sh aplica cuando el
+    playbook es bloqueo_ip.
 
     Necesario porque el trafico de prueba (este script) y el 'atacante'
-    simulado salen de la misma maquina: Docker Desktop en macOS enruta el
-    trafico host->contenedor con una IP de NAT (172.29.0.1 / 192.168.65.1)
-    que es indistinguible de una IP de atacante real. Sin este cleanup, la
-    primera corrida que dispare bloqueo_ip deja bloqueado al propio host y
-    todas las corridas siguientes de la tanda fallarian por timeout (no por
-    ningun problema del pipeline, sino porque el bloqueo ya aplicado se lo
-    impide). En produccion el atacante real tendria una IP distinta a la
-    del analista, asi que este auto-unblock no maquilla la metrica: mttr ya
-    se capturo con el bloqueo realmente aplicado, esto solo evita que el
-    laboratorio se bloquee a si mismo entre corridas.
+    simulado salen de la misma maquina: para el target "local", Docker
+    Desktop en macOS enruta el trafico host->contenedor con una IP de NAT
+    (172.29.0.1 / 192.168.65.1) indistinguible de un atacante real; para
+    "gcp"/"azure" el trafico llega con la IP Tailscale de este laptop, que
+    tampoco se distingue de un atacante real. Sin este cleanup, la primera
+    corrida que dispare bloqueo_ip deja bloqueado al propio host y todas las
+    corridas siguientes de la tanda fallarian por timeout (no por ningun
+    problema del pipeline, sino porque el bloqueo ya aplicado se lo impide).
+    En produccion el atacante real tendria una IP distinta a la del analista,
+    asi que este auto-unblock no maquilla la metrica: mttr ya se capturo con
+    el bloqueo realmente aplicado, esto solo evita que el laboratorio se
+    bloquee a si mismo entre corridas.
 
     El despacho a Tracecat (y por lo tanto la aplicacion real del DROP) es
     asincrono respecto a la linea 'Resultado:' -- mttr se captura cuando
     langchain-service responde, pero Tracecat todavia no termino de llamar
-    a la API de Wazuh para ejecutar bloqueo-ip-tesis.sh en el agente DVWA.
-    Por eso se hace polling de la regla en vez de un solo intento de borrado
-    inmediato (que casi siempre llega demasiado temprano y no encuentra
-    nada que borrar)."""
+    a la API de Wazuh para ejecutar bloqueo-ip-tesis.sh en el agente. Por eso
+    se hace polling de la regla en vez de un solo intento de borrado
+    inmediato (que casi siempre llega demasiado temprano y no encuentra nada
+    que borrar).
+
+    IMPORTANTE (confirmado empiricamente 2026-07-30, disparando sqli contra
+    --target azure): el workflow de Tracecat para bloqueo_ip esta fijo al
+    agente DVWA local -- el DROP real siempre aparece en el contenedor
+    "dvwa" local via `docker exec`, sin importar cual target (local/gcp/
+    azure) genero la alerta que curso el analisis. Por eso la limpieza de
+    abajo corre siempre contra el contenedor local, independientemente del
+    parametro target: no hay un DROP remoto que limpiar en las VMs de GCP/
+    Azure porque ahi nunca se aplica ninguno (Tracecat no tiene wired un
+    active-response ad-hoc contra esos agentes, ver Step 3 en CLAUDE.md)."""
     if not src_ip or src_ip in ("N/A", ""):
         return
 
@@ -366,12 +497,14 @@ def _limpiar_bloqueo_ip(src_ip, debug=False):
               f"no este configurada")
 
 
-def leer_resultado_logs(t0, tipo_ataque, timeout_s, poll_interval_s, debug=False):
+def leer_resultado_logs(t0, tipo_ataque, timeout_s, poll_interval_s, target="local", debug=False):
     """Hace polling sobre el log de modelo-ml-ar.sh (dentro de wazuh-manager)
     hasta encontrar la linea 'Resultado:' de la corrida disparada en t0, o
     hasta agotar timeout_s. Si el playbook resultante fue bloqueo_ip,
     revierte el DROP de iptables para que la siguiente corrida no quede
-    bloqueada (ver _limpiar_bloqueo_ip)."""
+    bloqueada (ver _limpiar_bloqueo_ip) -- el DROP siempre cae en el
+    contenedor dvwa local sin importar el target, ver la nota en esa
+    funcion."""
     deadline = time.time() + timeout_s
     mttd_ms = None
     mttr_ms = None
@@ -390,28 +523,29 @@ def leer_resultado_logs(t0, tipo_ataque, timeout_s, poll_interval_s, debug=False
     if playbook == "bloqueo_ip" and src_ip:
         if debug:
             print(f"  [debug] playbook=bloqueo_ip detectado, limpiando DROP de {src_ip}")
-        _limpiar_bloqueo_ip(src_ip, debug=debug)
+        _limpiar_bloqueo_ip(src_ip, target=target, debug=debug)
 
     return mttd_ms, mttr_ms
 
 
-def correr_trial_firma(tipo_ataque, debug=False):
+def correr_trial_firma(tipo_ataque, target="local", debug=False):
     trial_id = str(uuid.uuid4())[:8]
-    t0 = disparar_ataque_dvwa(tipo_ataque)
+    t0 = disparar_ataque_dvwa(tipo_ataque, target=target)
     mttd_ms, mttr_ms = leer_resultado_logs(
-        t0, tipo_ataque, CONFIG["timeout_s"], CONFIG["poll_interval_s"], debug=debug)
+        t0, tipo_ataque, CONFIG["timeout_s"], CONFIG["poll_interval_s"],
+        target=target, debug=debug)
 
     if mttd_ms is None or mttr_ms is None:
         return {
             "trial_id": trial_id, "tipo_ataque": tipo_ataque, "condicion": "con_ia",
-            "ruta": "firma", "mttd_ms": mttd_ms, "mttr_ms": mttr_ms,
+            "ruta": "firma", "target": target, "mttd_ms": mttd_ms, "mttr_ms": mttr_ms,
             "timestamp": now_iso(), "status": "timeout",
             "detalle": "no se encontro entrada correlacionada en logs dentro del timeout",
         }
 
     return {
         "trial_id": trial_id, "tipo_ataque": tipo_ataque, "condicion": "con_ia",
-        "ruta": "firma", "mttd_ms": mttd_ms, "mttr_ms": mttr_ms,
+        "ruta": "firma", "target": target, "mttd_ms": mttd_ms, "mttr_ms": mttr_ms,
         "timestamp": now_iso(), "status": "ok", "detalle": "",
     }
 
@@ -458,7 +592,7 @@ def correr_trial_flujo(tipo_ataque, fila, langchain_url):
     except (requests.RequestException, ValueError) as e:
         return {
             "trial_id": trial_id, "tipo_ataque": tipo_ataque, "condicion": "con_ia",
-            "ruta": "flujo", "mttd_ms": None, "mttr_ms": None,
+            "ruta": "flujo", "target": "n/a", "mttd_ms": None, "mttr_ms": None,
             "timestamp": now_iso(), "status": "fail", "detalle": str(e)[:200],
         }
 
@@ -469,7 +603,10 @@ def correr_trial_flujo(tipo_ataque, fila, langchain_url):
 
     return {
         "trial_id": trial_id, "tipo_ataque": tipo_ataque, "condicion": "con_ia",
-        "ruta": "flujo", "mttd_ms": mttd_ms, "mttr_ms": mttr_ms,
+        # ruta "flujo" no dispara ataques contra ninguna VM DVWA -- solo
+        # reenvia filas de CICIDS2017 al langchain-service local, por eso
+        # "target" no aplica.
+        "ruta": "flujo", "target": "n/a", "mttd_ms": mttd_ms, "mttr_ms": mttr_ms,
         "timestamp": now_iso(), "status": status, "detalle": detalle,
     }
 
@@ -484,6 +621,10 @@ def main():
                           "flujo: portscan|ddos|web_attack|botnet")
     ap.add_argument("--n", type=int, required=True, help="numero de repeticiones")
     ap.add_argument("--dataset", help="ruta al CSV de CICIDS2017 (solo ruta=flujo)")
+    ap.add_argument("--target", choices=list(TARGETS_DVWA.keys()),
+                     default=CONFIG["dvwa_target"],
+                     help="instancia DVWA a atacar, solo aplica a --ruta firma "
+                          "(default: %(default)s). Ver TARGETS_DVWA en CONFIG.")
     ap.add_argument("--output", default=CONFIG["output_csv"])
     ap.add_argument("--debug", action="store_true",
                      help="en cada intento de polling, imprime que archivo/comando "
@@ -499,12 +640,13 @@ def main():
             raise SystemExit("--dataset es obligatorio para --ruta flujo")
         filas = cargar_filas_dataset(args.dataset, args.ataque, args.n)
 
+    target_desc = f" | target={args.target}" if args.ruta == "firma" else ""
     print(f"Iniciando {args.n} corridas | ruta={args.ruta} | ataque={args.ataque} "
-          f"| condicion=con_ia")
+          f"| condicion=con_ia{target_desc}")
 
     for i in range(args.n):
         if args.ruta == "firma":
-            fila_result = correr_trial_firma(args.ataque, debug=args.debug)
+            fila_result = correr_trial_firma(args.ataque, target=args.target, debug=args.debug)
         else:
             if i >= len(filas):
                 print("  [info] se agotaron las filas disponibles del dataset, deteniendo.")

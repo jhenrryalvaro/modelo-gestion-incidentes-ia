@@ -1,0 +1,2 @@
+trial_id,tipo_ataque,condicion,ruta,target,mttd_ms,mttr_ms,timestamp,status,detalle
+2f31c3d6,sqli,con_ia,firma,gcp,,,2026-07-30T04:36:53.578458+00:00,timeout,no se encontro entrada correlacionada en logs dentro del timeout
