@@ -1,0 +1,11 @@
+trial_id,tipo_ataque,condicion,ruta,target,mttd_ms,mttr_ms,timestamp,status,detalle
+a8466f00,sqli,con_ia,firma,gcp,439.06,7022.21,2026-10-21T05:34:44.064858+00:00,ok,
+bca0d793,sqli,con_ia,firma,gcp,321.47,4980.61,2026-10-21T05:35:11.004117+00:00,ok,
+805f80d7,sqli,con_ia,firma,gcp,269.51,4978.19,2026-10-21T05:35:22.541674+00:00,ok,
+1e090ecb,sqli,con_ia,firma,gcp,5029.5,10007.62,2026-10-21T05:35:50.794310+00:00,ok,
+68cf2096,sqli,con_ia,firma,gcp,494.32,4791.93,2026-10-21T05:36:05.200210+00:00,ok,
+acad7e61,sqli,con_ia,firma,azure,378.72,5128.11,2026-10-21T05:36:38.242914+00:00,ok,
+be94d064,sqli,con_ia,firma,azure,288.22,5255.45,2026-10-21T05:36:49.444654+00:00,ok,
+2820b496,sqli,con_ia,firma,azure,429.72,4919.3,2026-10-21T05:37:10.294818+00:00,ok,
+10b18d7e,sqli,con_ia,firma,azure,165.23,5087.69,2026-10-21T05:37:21.046411+00:00,ok,
+799e88dc,sqli,con_ia,firma,azure,175.94,4523.73,2026-10-21T05:37:39.308869+00:00,ok,
