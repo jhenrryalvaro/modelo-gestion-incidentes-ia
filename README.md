@@ -1,60 +1,189 @@
-# CLAUDE.md
+# AI-Assisted Cybersecurity Incident Management
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Master's thesis project that builds and evaluates an AI-assisted incident detection and
+response pipeline, combining a SIEM/XDR, a machine-learning classifier, a large language
+model and a SOAR platform:
 
-## What this repo is
+```
+Wazuh (SIEM/XDR) ──► Random Forest (CICIDS2017) ──► LLM via LangChain ──► Tracecat (SOAR)
+   detection            classification              analysis + playbook     automated response
+```
 
-A master's thesis project (Spanish-language) building an AI-assisted cybersecurity incident
-management pipeline: **Wazuh (SIEM/XDR) → Random Forest model → LLM (Claude/Gemini via
-LangChain) → Tracecat (SOAR)**. Detection triggers ML classification and/or signature rules,
-an LLM produces a structured Spanish-language incident analysis and suggests a playbook, and
-Tracecat (planned/partial) dispatches automated response actions. MTTD/MTTR timings are
-captured throughout as thesis metrics.
+When an attack is detected, the pipeline classifies it, has an LLM (Claude or Gemini)
+produce a structured incident analysis in Spanish with a suggested response playbook, and
+dispatches that playbook to Tracecat for automated response (e.g. blocking the attacker's
+IP). MTTD (Mean Time To Detect) and MTTR (Mean Time To Respond) are measured end to end and
+compared against a manual baseline, which is the central metric of the thesis.
 
-Two independent Docker Compose projects, run from the parent directory `~/Documents/MAESTRIA_2026/modelo/`:
+> The code, comments, prompts and LLM output are in Spanish; this README is in English.
 
-- `tesis-ciberseguridad/` — main stack (Wazuh, modelo-ml, langchain-service, DVWA)
-- `tracecat/` — SOAR stack, has its own docker-compose (official Tracecat installer), wired in later
+---
 
-## Common commands
+## Table of contents
 
-All commands below assume `cd tesis-ciberseguridad` unless noted.
+1. [Architecture](#architecture)
+2. [Repository layout](#repository-layout)
+3. [Services](#services)
+4. [Getting started](#getting-started)
+5. [Training the ML model](#training-the-ml-model)
+6. [Running the experiment (MTTD/MTTR)](#running-the-experiment-mttdmttr)
+7. [Troubleshooting](#troubleshooting)
+8. [Security notice](#security-notice)
+
+---
+
+## Architecture
+
+![Docker architecture](tesis-ciberseguridad/docs/arquitectura-docker.png)
+
+The system has **two independent detection paths**.
+
+### 1. Signature path (live): DVWA → Wazuh → LLM → Tracecat
+
+1. Attacks are launched against **DVWA** (Damn Vulnerable Web Application), which runs as a
+   Wazuh agent.
+2. Wazuh parses DVWA's Apache access log with custom rules in
+   [local_rules.xml](tesis-ciberseguridad/wazuh/config/local_rules.xml)
+   (rules 100001–100006: `sqli`, `xss`, `traversal`, `cmdi`, `bruteforce`).
+3. A matching alert triggers the active-response script
+   [modelo-ml-ar.sh](tesis-ciberseguridad/wazuh/active-response/modelo-ml-ar.sh) on the
+   manager, which sends the alert to `langchain-service` (`POST /alerta-web`).
+4. The LLM analyzes the alert and suggests a playbook. If it is actionable, the service
+   forwards it to Tracecat through a webhook.
+5. For `bloqueo_ip`, Tracecat calls the Wazuh API to run
+   [bloqueo-ip-tesis.sh](tesis-ciberseguridad/dvwa/active-response/bloqueo-ip-tesis.sh) on
+   the DVWA agent, which adds an `iptables DROP` rule for the attacker's IP.
+
+### 2. Flow-based ML path (comparative)
+
+1. Network-flow features (CICIDS2017 format) are sent to `langchain-service`
+   (`POST /pipeline`).
+2. The service calls `modelo-ml` (`POST /predecir`), where a Random Forest classifies the flow.
+3. Malicious or low-confidence flows are analyzed by the LLM (`/analizar`). Flows classified
+   as BENIGN with high confidence skip the LLM call, which saves tokens.
+
+This path is driven by the replay scripts, not by live traffic: CICIDS2017 flow features
+(flow duration, flag counts, inter-arrival times…) don't exist in application-layer HTTP
+alerts.
+
+### LLM output
+
+Both prompts (`PROMPT_ANALISIS` and `PROMPT_ALERTA_WEB` in
+[langchain-service/app/main.py](tesis-ciberseguridad/langchain-service/app/main.py)) require a
+fixed, structured Spanish report that ends with a `PLAYBOOK SUGERIDO:` line. The function
+`extraer_playbook()` reads the playbook from that line.
+
+---
+
+## Repository layout
+
+```
+.
+├── config/                         # Wazuh indexer certificate config and generated certs
+├── generate-indexer-certs.yml      # Compose file for generating Wazuh certificates
+├── entrenamiento/                  # ML training (runs on the host)
+│   ├── 01_preprocesamiento_cicids2017.py
+│   ├── 02_entrenamiento_modelo.py
+│   └── 03_api_modelo.py
+├── tesis-ciberseguridad/           # Main Docker Compose stack
+│   ├── docker-compose.yml
+│   ├── start.sh / stop.sh          # Orchestrated start/stop
+│   ├── wazuh/                      # Manager config, custom rules, active-response script
+│   ├── modelo-ml/                  # FastAPI service serving the Random Forest
+│   ├── langchain-service/          # FastAPI + LangChain orchestrator
+│   ├── dvwa/                       # DVWA image with an embedded Wazuh agent
+│   ├── step4-test/                 # Experiment runner and collected dataset
+│   └── docs/                       # Architecture diagram
+└── tracecat/                       # SOAR stack (separate Docker Compose project)
+```
+
+Not in git (see `.gitignore`): the CICIDS2017 dataset (`entrenamiento/cicids2017/`), the
+trained model (`modelo_output/`) and `.env` files.
+
+---
+
+## Services
+
+| Service | Port | Description |
+|---|---|---|
+| `wazuh.indexer` | – | Wazuh 4.7.3 indexer (OpenSearch) |
+| `wazuh.manager` | 1514, 1515, 55000 | Wazuh manager: agent traffic, agent enrollment, REST API |
+| `wazuh.dashboard` | 443 | Wazuh web UI at `https://localhost` |
+| `modelo-ml` | 8000 | Random Forest API: `/predecir`, `/features`, `/health` (docs at `/docs`) |
+| `langchain-service` | 8001 | LLM orchestrator: `/analizar`, `/pipeline`, `/alerta-web`, `/health` |
+| `dvwa` | 8080 | Vulnerable web app; registers itself as a Wazuh agent each time it starts |
+| Tracecat | see `tracecat/.env` | SOAR platform, separate stack under `tracecat/` |
+
+Notes:
+
+- If the trained model files are missing from `modelo-ml/modelo_output/`, `modelo-ml`
+  returns **random demo predictions**.
+- `LLM_PROVIDER` selects the LLM: `anthropic` (default, Claude) or `google` (Gemini).
+- Until `TRACECAT_WEBHOOK_URL` is set, dispatch returns `{"status": "no_configurado"}`.
+  This is expected.
+- Remote attack targets (GCP and Azure VMs) can be added as Wazuh agents over a Tailscale
+  network.
+
+---
+
+## Getting started
+
+### Prerequisites
+
+- Docker and Docker Compose (developed on Docker Desktop for macOS)
+- An Anthropic and/or Google AI API key
+- Python 3 on the host, for training and the experiment scripts
+
+### Configuration
+
+Create `tesis-ciberseguridad/.env`:
+
+```env
+ANTHROPIC_API_KEY=...
+GOOGLE_API_KEY=...
+LLM_PROVIDER=anthropic          # or: google
+TRACECAT_WEBHOOK_URL=           # set once the Tracecat workflow exists
+```
+
+For Tracecat, copy `tracecat/.env.example` to `tracecat/.env` (or use `tracecat/env.sh`).
+Then run `tracecat/setup_tracecat.sh`.
+
+### Start and stop
 
 ```bash
-# Full stack start/stop (handles ordering, health waits, workarounds)
-./start.sh
+cd tesis-ciberseguridad
+./start.sh      # starts services in the right order and waits for health checks
 ./stop.sh
+```
 
-# Manual staged startup (see start.sh for the canonical order/timing)
+Manual staged startup (`start.sh` has the exact order and timing):
+
+```bash
 docker compose up -d wazuh.indexer && sleep 45
-docker compose up -d wazuh.manager           # wait for healthy, up to ~4 min
+docker compose up -d wazuh.manager            # can take up to ~4 min to become healthy
 docker compose up -d wazuh.dashboard
 docker compose up -d modelo-ml langchain-service dvwa
 cd ../tracecat && docker compose up -d
+```
 
-# Status / logs
+### First-time DVWA setup
+
+Open `http://localhost:8080/setup.php`, click **Create / Reset Database**, log in, and set
+the security level to **low**.
+
+### Health checks
+
+```bash
 docker ps --format "table {{.Names}}\t{{.Status}}"
-docker compose logs -f modelo-ml
-docker compose logs -f langchain-service
-docker compose logs -f wazuh.manager
-
-# Health checks
 curl http://localhost:8000/health   # modelo-ml
 curl http://localhost:8001/health   # langchain-service
+```
 
-# Recreate a service after editing its config/env (compose `restart` is often NOT enough,
-# see gotchas below)
-docker compose up -d --force-recreate <service>
+### End-to-end test (flow path)
 
-# Retrain the ML model (run on host, not in Docker)
-cd ../entrenamiento
-python3 -m venv /tmp/tesis-train && source /tmp/tesis-train/bin/activate
-pip install pandas numpy scikit-learn matplotlib seaborn joblib
-python3 01_preprocesamiento_cicids2017.py
-python3 02_entrenamiento_modelo.py
-cp -r modelo_output/ ../tesis-ciberseguridad/modelo-ml/modelo_output/
+From `tesis-ciberseguridad/`, send a real PortScan sample through `/pipeline`:
 
-# End-to-end pipeline test (feeds a real PortScan sample through /pipeline)
+```bash
 python3 -c "
 import pandas as pd, json
 df = pd.read_csv('modelo-ml/modelo_output/cicids2017_limpio.csv')
@@ -64,205 +193,86 @@ print(json.dumps({'alerta_id': 'TEST-PORTSCAN-001', 'features': features}))
 " | curl -X POST http://localhost:8001/pipeline -H "Content-Type: application/json" -d @-
 ```
 
-There is no test suite, linter, or build step in this repo — it's an infra/ML lab, not an
-application with CI. Verification is done by exercising the running stack (see
-`tesis-ciberseguridad/README.md` "Solución de problemas frecuentes" and
-`HANDOFF_CLAUDE_CODE.md` for known-good manual checks).
+---
 
-Container names use hyphens (`wazuh-manager`) but Compose **service** names use dots
-(`wazuh.manager`) — `docker exec` needs the hyphenated form, `docker compose up/restart/build`
-needs the dotted form. Easy to mix up.
+## Training the ML model
 
-## Architecture
+Training runs on the host, not in Docker. Place the CICIDS2017 CSVs in
+`entrenamiento/cicids2017/`, then run:
 
-### Two independent attack-detection paths
+```bash
+cd entrenamiento
+python3 -m venv .venv && source .venv/bin/activate
+pip install pandas numpy scikit-learn matplotlib seaborn joblib
+python3 01_preprocesamiento_cicids2017.py
+python3 02_entrenamiento_modelo.py
+cp -r modelo_output/ ../tesis-ciberseguridad/modelo-ml/modelo_output/
+docker compose -f ../tesis-ciberseguridad/docker-compose.yml up -d --force-recreate modelo-ml
+```
 
-1. **ML flow-based path** (experimental/comparative, OE4 of the thesis): raw network-flow
-   features → `modelo-ml` (`POST /predecir`) → Random Forest (trained on CICIDS2017) →
-   `langchain-service` (`POST /pipeline`, which internally calls `/predecir` then `/analizar`).
-   BENIGN traffic with high model confidence skips the LLM call entirely (token-cost
-   optimization). Driven manually/by test scripts, not by live DVWA traffic — CICIDS2017 flow
-   features (Flow Duration, SYN Flag Count, IAT, etc.) don't exist for app-layer HTTP alerts.
+---
 
-2. **Wazuh signature path** (the live path, DVWA → Wazuh → LLM): Wazuh's own rule engine
-   (`wazuh/config/local_rules.xml`, rules 100001–100006: sqli/xss/traversal/cmdi/bruteforce)
-   parses DVWA's Apache access log and fires on rule groups `sqli|xss|traversal|cmdi|bruteforce`
-   (the active-response's `<rules_group>` in `ossec.conf` — **not** the generic `attack` group;
-   see gotcha below on why that matters). This triggers the
-   active-response script `wazuh/active-response/modelo-ml-ar.sh` on the **manager**
-   (`<active-response><location>server</location>` in `ossec.conf` — despite the misleading
-   "runs on the manager, called `local`" comment inside the script itself, which is stale;
-   `local` in Wazuh means "the agent that raised the alert," not "the manager" — this was a
-   real bug, fixed by setting `location` to `server`). The script POSTs to
-   `langchain-service:8001/alerta-web`, which analyzes directly with the LLM (no modelo-ml
-   involved) and, if the LLM's suggested playbook is actionable, dispatches to Tracecat via
-   webhook (`despachar_tracecat()`). Until `TRACECAT_WEBHOOK_URL` is set, dispatch reports
-   `{"status": "no_configurado"}` — expected, not a bug.
+## Running the experiment (MTTD/MTTR)
 
-Both LLM prompts (`PROMPT_ANALISIS`, `PROMPT_ALERTA_WEB` in `langchain-service/app/main.py`)
-force a fixed structured Spanish output including a `PLAYBOOK SUGERIDO:` line, parsed by
-`extraer_playbook()` with a regex anchored to that exact line (not a substring search — that
-used to false-positive when the LLM merely mentioned another playbook name in passing).
+[run_experiment_con_ia.py](tesis-ciberseguridad/step4-test/run_experiment_con_ia.py) runs
+repeated trials of the AI-assisted condition ("con IA") and appends MTTD/MTTR results to a
+CSV. These results are then compared with a manual baseline ("sin IA").
 
-### Services (`tesis-ciberseguridad/docker-compose.yml`)
+```bash
+cd tesis-ciberseguridad/step4-test
 
-- `wazuh.indexer` / `wazuh.manager` / `wazuh.dashboard` — Wazuh 4.7.3. Manager mounts config
-  via `/wazuh-config-mount/...` (Wazuh's supported override mechanism), **not** directly into
-  `/var/ossec/etc` — a raw bind mount there breaks the entrypoint's restore of
-  `etc/shared/`/`ar.conf` from the image backup (see comment in docker-compose.yml).
-- `modelo-ml` (port 8000) — FastAPI serving the Random Forest (`/predecir`, `/features`,
-  `/health`). Falls back to random demo predictions if the `.pkl`/scaler/feature-list artifacts
-  aren't present (`modelo_output/` is gitignored — must be generated by the training scripts).
-- `langchain-service` (port 8001) — FastAPI + LangChain, orchestrates both detection paths
-  above. `LLM_PROVIDER` env var (`anthropic` default / `google`) switches between Claude
-  Sonnet and Gemini.
-- `dvwa` (port 8080) — custom image (`vulnerables/web-dvwa` base, Debian 9/stretch, EOL —
-  apt calls need `--allow-unauthenticated`/`Acquire::Check-Valid-Until=false`). Self-registers
-  as a Wazuh agent against the manager's API on every container start
-  (`dvwa/entrypoint.sh`) — deletes any stale agent entry with the same name first, since the
-  agent ID changes on every restart. Requires `security.php` set to **low** and a one-time
-  `/setup.php` → "Create/Reset Database" click before login works.
-- Tracecat — separate stack under `../tracecat/`, integrated via webhook, not yet fully wired
-  into this compose file (placeholder comment in docker-compose.yml).
+# Signature path: live attacks against DVWA
+python3 run_experiment_con_ia.py --ruta firma --ataque sqli --n 20
+#   --ataque: sqli | xss | traversal | cmdi | bruteforce
+#   --target: local (default) | gcp | azure
 
-### In-progress: Step 3, real IP blocking
+# Flow path: CICIDS2017 replay against /pipeline
+python3 run_experiment_con_ia.py --ruta flujo --ataque portscan --n 20 \
+    --dataset ../modelo-ml/modelo_output/cicids2017_limpio.csv
+#   --ataque: portscan | ddos | web_attack | botnet
 
-`tesis-ciberseguridad/step3-ip-block-staging/step3-ip-block/` contains a **design proposal**
-(not yet verified against the live stack — see its README's "What I could not verify"
-section) for closing the loop: Tracecat receiving `playbook="bloqueo_ip"` from
-`despachar_tracecat()`, authenticating to the Wazuh API, and issuing an ad-hoc
-(`!`-prefixed) active-response call on the DVWA agent to run `bloqueo-ip-tesis.sh` (a wrapper
-around Wazuh's stock `firewall-drop.sh`), which applies an `iptables DROP` rule inside the
-DVWA container's own network namespace. Chosen over (a) disconnecting the Docker network
-(semantically host-isolation, not IP-block, and mounting `docker.sock` is a container-escape
-risk) and (b) a reverse-proxy blocklist (bypasses the Wazuh AR subsystem the thesis is
-evaluating). The `dvwa/active-response/bloqueo-ip-tesis.sh` and `dvwa` service's `NET_ADMIN`/
-`NET_RAW` + volume mount in docker-compose.yml are already applied; open item is validating
-the actual Tracecat workflow YAML and the Wazuh API's ad-hoc active-response call shape
-against the running manager's exact API version.
+# Useful flags: --output <csv>, --debug (single trials: --n 1 --debug)
+```
 
-### In-progress: Step 4 (OE4), automated con_ia/sin_ia experiment runs
+The script reads timings from the log written by the active-response script in the manager
+container (`/var/ossec/logs/active-response/modelo-ml-ar.log`). After each `bloqueo_ip`
+trial it removes the `iptables` block so the next trial can reach DVWA. Results go to
+`dataset_con_ia.csv` by default.
 
-`tesis-ciberseguridad/step4-test/` automates the MTTD/MTTR data collection comparing "con IA"
-vs "sin IA" (see `protocolo_experimental.md` for the full design: 9 attack types across
-2 routes, ~575 planned trials). Key scripts: `run_experiment_con_ia.py` (ruta firma = live
-DVWA attacks, ruta flujo = CICIDS2017 replay against `/pipeline`), `baseline_sin_ia.py`
-(keyboard-timed manual/semi-scripted baseline, reuses `disparar_ataque_dvwa` from the con_ia
-script so T0 firing is identical across conditions).
+---
 
-**As of 2026-07-23/24**, `run_experiment_con_ia.py` (`--ruta firma`) went from 0/20 successful
-trials to fully working, after finding and fixing (in order of discovery):
+## Troubleshooting
 
-1. The script's original log-source config was entirely wrong: it assumed a host-readable
-   `/var/ossec/logs/active-responses.log` and a `langchain-service` file log — neither exists.
-   `/var/ossec/logs` is a **named Docker volume**, never bind-mounted to host, and
-   `langchain-service` never writes to a file at all (`mttd_ms`/`mttr_ms` only exist in its
-   HTTP response). The real, only source for both metrics is a single plain-text line
-   `modelo-ml-ar.sh` writes inside the `wazuh-manager` container:
-   `/var/ossec/logs/active-response/modelo-ml-ar.log`, format
-   `[ISO8601] Resultado: playbook=X mttd=Yms mttr=Zms`. The script now reads it via
-   `docker exec wazuh-manager tail ...` and regex-parses that line (see
-   `_buscar_resultado_ar()`).
-2. The `sqli` payload (`1' OR '1'='1`) never matched rule 100001 (see gotcha below) — fixed to
-   a UNION-based payload.
-3. The `cmdi` payload was invisible to Wazuh for two stacked reasons: (a) it was sent via POST
-   body, which Apache never logs in the URL field Wazuh's decoder reads — fixed by sending
-   `ip` via querystring (`$_REQUEST['ip']` accepts either) while keeping `Submit` in the POST
-   body (DVWA's form-processing gate is `isset($_POST['Submit'])`); (b) even after that, using
-   `requests`' `params=` dict silently percent-encoded `/` to `%2F`, so rule 100004's literal
-   `/bin/sh` string never matched the raw logged URL — fixed by building that one query string
-   by hand (`url_query_literal` in `PAYLOADS_DVWA["cmdi"]`) so slashes survive unencoded.
-4. `bloqueo_ip` trials block the *host's own* traffic: Docker Desktop on macOS collapses all
-   host→container traffic to one NAT IP, indistinguishable from the "attacker" IP Tracecat
-   tells `bloqueo-ip-tesis.sh` to `iptables DROP` inside the DVWA container. Without cleanup,
-   the first successful `bloqueo_ip` trial locks out every trial after it in the same batch.
-   Fixed with `_limpiar_bloqueo_ip()`: after capturing mttd/mttr, it polls (Tracecat's dispatch
-   is asynchronous relative to when mttr is logged) for the DROP rule to actually appear, then
-   removes it.
-5. `local_rules.xml` rule 100001 matched the bare substring `exec` anywhere in the URL,
-   including inside DVWA's own path `/vulnerabilities/exec/` — so *any* request to that page,
-   injection or not, was misclassified as SQLi, permanently shadowing rule 100004. Fixed:
-   `exec[^/]` (matches real injection uses like `exec(`/`exec=`, not the bare path segment).
-   Required a `wazuh.manager` recreate to apply.
-6. `ossec.conf`'s active-response was scoped to `<rules_group>attack</rules_group>`, which
-   isn't specific to the thesis's 5 custom rules — Wazuh's entire built-in
-   `0270-web_appsec_rules.xml` ruleset is wrapped in `<group name="web,appsec,attack,">`,
-   so e.g. stock rule 31530 ("POST request received", level 3, `no_log`) also carries group
-   `attack` and was silently triggering the full LLM+Tracecat pipeline on **any** POST request.
-   (`no_log` only suppresses writing to `alerts.json` — it does **not** suppress
-   active-response dispatch, which is the actual footgun here.) Fixed: narrowed to
-   `sqli|xss|traversal|cmdi|bruteforce`. Also required a `wazuh.manager` recreate.
-7. `langchain-service`'s `extraer_playbook()` crashed with a 500 (`.search()` on `None`) when
-   the LLM occasionally returned no text content (seen during rapid repeated test calls, with
-   a pydantic `TextBlock`/`ToolUseBlock` serializer warning alongside it). Fixed with a
-   null-check; required rebuilding the `langchain-service` image (`build:` context, not
-   bind-mounted, so `--force-recreate` alone isn't enough — needs `--build` too).
+- **Service names and container names differ.** Compose service names use dots
+  (`wazuh.manager`) and container names use hyphens (`wazuh-manager`). Use the dotted name
+  with `docker compose`, and the hyphenated name with `docker exec`.
+- **Config changes are not picked up.** After editing `wazuh/config/ossec.conf` or
+  `local_rules.xml`, recreate the container:
+  `docker compose up -d --force-recreate wazuh.manager`. On macOS, restarting Wazuh inside
+  the container is not reliable.
+- **Code changes in `langchain-service` are not picked up.** This service is built from its
+  Dockerfile rather than bind-mounted, so rebuild it:
+  `docker compose up -d --build --force-recreate langchain-service`.
+- **The manager is `unhealthy` (`wazuh-db` not running).** Touch
+  `/var/ossec/etc/shared/ar.conf` and `client.keys` inside the container, then run
+  `wazuh-control restart`. The health-wait loop in `start.sh` covers this case.
+- **A SQLi test doesn't trigger an alert.** Rule 100001 matches SQL keywords such as `UNION`
+  and `SELECT`. The classic `1' OR '1'='1` payload does not match it, so test with a
+  UNION-based payload.
+- **The active response fires on unrelated requests.** `<rules_group>` in `ossec.conf` must
+  list `sqli|xss|traversal|cmdi|bruteforce`, not the generic `attack` group, which Wazuh's
+  built-in web rules also use. `no_log` on a rule does not stop active responses.
+- **DVWA is unreachable from the host.** On macOS, Docker Desktop sends all host traffic from
+  a single NAT IP, so a real `bloqueo_ip` response blocks the host too. Check and clear the
+  rule with `docker exec dvwa iptables -L INPUT -n -v`.
+- **DVWA image build fails at `apt`.** The base image is Debian 9 (end of life), so apt
+  needs `--allow-unauthenticated` and `Acquire::Check-Valid-Until=false`.
 
-All 7 fixes verified live against the running stack (not just read from code) — confirmed the
-exact rule ID firing for each payload, confirmed no leftover `iptables` state after batches,
-confirmed the benign-request false-positive is gone post-fix.
+---
 
-**Not yet verified**: `xss`, `traversal`, `bruteforce` payloads/rules in `PAYLOADS_DVWA` —
-only `sqli` and `cmdi` got the full live-fire treatment above. Given how many "looks right in
-the code but isn't" issues turned up for those two, don't trust the other three without a
-`--n 1 --debug` sanity check first (watch for `regla=<expected 100002/100003/100006>` in
-`docker exec wazuh-manager tail /var/ossec/logs/active-response/modelo-ml-ar.log`, not just
-`status=ok` — a wrong-but-adjacent rule firing would still look like success from the CSV
-alone, same failure mode rule 100001 masked for cmdi).
+## Security notice
 
-**Next steps**: (1) sanity-check xss/traversal/bruteforce with `--n 1 --debug` each; (2) clear
-or archive `step4-test/dataset_con_ia.csv` before real batches — it currently still holds the
-20 failed timeout rows from before any of the above fixes; (3) run the real
-`--ruta firma --ataque sqli --n 20` (and other attack types) batches; (4) `--ruta flujo`
-(CICIDS2017replay) hasn't been touched this round — untested against the current pipeline.
-
-### Root-level integration guides
-
-`azure-metasploitable.md`, `gcp-dvwa.md`, `dvwa.md` document connecting additional attack
-targets as Wazuh agents: Azure/GCP VMs over a Tailscale mesh (manager reachable at its
-Tailscale IP), and the local DVWA container directly over the `tesis-network` Docker bridge
-(no Tailscale needed — same Compose network as the manager). `HANDOFF_CLAUDE_CODE.md`
-(inside `tesis-ciberseguridad/`) is a running session handoff log of bugs found/fixed and
-current blockers — check it for the latest known state before assuming something works.
-
-## Known gotchas (don't re-discover these)
-
-- Editing `wazuh/config/ossec.conf` on the host and running `wazuh-control restart` inside
-  the container **does not** reliably pick up the change on macOS Docker Desktop (stale
-  bind-mount inode). Use `docker compose up -d --force-recreate wazuh.manager` instead.
-- The default SQLi rule (100001) only matches URLs containing
-  `select|union|insert|drop|delete|update|cast|convert|declare|exec[^/]` (the `[^/]` on `exec`
-  is a 2026-07-24 fix — the bare word `exec` matched DVWA's own `/vulnerabilities/exec/` path,
-  misclassifying every command-injection request as SQLi and permanently shadowing rule
-  100004; see Step 4 section above). The classic `1' OR '1'='1` bypass does **not** trigger
-  100001 either — use a UNION-style payload for testing.
-- `<rules_group>` in `ossec.conf`'s `<active-response>` must name the thesis's own rule groups
-  (`sqli|xss|traversal|cmdi|bruteforce`), **not** the generic `attack` group — Wazuh's entire
-  built-in `0270-web_appsec_rules.xml` ruleset also carries group `attack`, so the broad form
-  fires the LLM+Tracecat pipeline on things like any plain POST request. Relatedly: a rule's
-  `<options>no_log</options>` only suppresses it from being written to `alerts.json` — it does
-  **not** suppress active-response dispatch, so a "silent" rule can still be firing your
-  automation.
-- `requests`' `params=` dict percent-encodes `/` to `%2F` when building a query string — if a
-  Wazuh `<url>` rule needs a literal `/` (e.g. `/bin/sh` in rule 100004) to survive into
-  Apache's access log unencoded, don't build that query param through `params=`; append a
-  hand-built query string directly to the URL instead (see `url_query_literal` in
-  `step4-test/run_experiment_con_ia.py`).
-- Docker Desktop on macOS collapses all host→container traffic to a single NAT IP
-  (`172.29.0.1` or `192.168.65.1`, inconsistently) — indistinguishable from a real attacker IP
-  to anything inside the container. A real `bloqueo_ip` response (Tracecat → Wazuh API →
-  `iptables DROP` inside the DVWA container) will therefore block the host's own test traffic,
-  not just the simulated attacker. `run_experiment_con_ia.py` auto-clears this after each
-  trial now; if testing manually, check `docker exec dvwa iptables -L INPUT -n -v` when DVWA
-  becomes unreachable from the host for no obvious reason.
-- `.env` files (`tesis-ciberseguridad/.env`, `tracecat/.env`) hold real `ANTHROPIC_API_KEY`/
-  `GOOGLE_API_KEY` values, are gitignored now, but were committed in earlier history —
-  rotating those keys is still an open item.
-- After a fresh `wazuh.manager` start/recreate it can come up `unhealthy` with `wazuh-db` not
-  running; the standard recovery is re-touching `/var/ossec/etc/shared/ar.conf` and
-  `client.keys` then `wazuh-control restart` (see README "Solución de problemas frecuentes"
-  and `start.sh`'s health-wait loop).
-- `langchain-service` is built from a `Dockerfile` (`build:` context), not bind-mounted —
-  editing `langchain-service/app/main.py` needs
-  `docker compose up -d --build --force-recreate langchain-service`, not just
-  `--force-recreate`, or the change won't take effect.
+This is an **isolated lab environment**. DVWA is intentionally vulnerable and must never be
+exposed to untrusted networks. The certificates under `config/` are lab-only. API keys
+belong in `.env` files, which git ignores. Keys that were committed in earlier history
+must be rotated.
